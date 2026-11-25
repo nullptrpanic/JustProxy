@@ -1,8 +1,8 @@
 # JustProxy
 
-A local HTTP proxy for iPhone, with a simple on/off control and session traffic statistics.
+A local HTTP proxy for iPhone and iPad, with a simple on/off control and session traffic statistics.
 
-JustProxy accepts requests from clients configured to use its displayed address and port. It forwards HTTP requests and supports HTTPS through CONNECT tunnels. Clients must be able to reach the iPhone over the network; Personal Hotspot is optional.
+JustProxy accepts requests from clients configured to use its displayed address and port. It forwards HTTP requests and supports HTTPS through CONNECT tunnels. Clients must be able to reach the device over the network; Personal Hotspot is optional.
 
 [User guide](https://nullptrpanic.github.io/JustProxy/) · [Privacy policy](https://nullptrpanic.github.io/JustProxy/privacy/)
 
@@ -17,9 +17,11 @@ JustProxy accepts requests from clients configured to use its displayed address 
 
 The app supports English and Simplified Chinese, following the system or per-app language preference with English as the fallback. The bundled setup guide and public support/privacy pages follow the browser's language preferences and offer a language switch. Repository documentation is maintained in English.
 
+App Store metadata is maintained in exactly two localizations: English (U.S., `en-US`) and Simplified Chinese (`zh-Hans`). Regional English preferences share the app's existing English translation.
+
 ## Use the proxy
 
-1. Connect the iPhone and client to a network that allows them to communicate.
+1. Connect the device and client to a network that allows them to communicate.
 2. Open JustProxy, choose a listening address, and tap the power control.
 3. Configure the client's HTTP proxy with the displayed IP address and port `8080`.
 4. Add `http://` before the copied endpoint to open the setup guide, or use a proxy-aware client:
@@ -46,10 +48,12 @@ The app supports English and Simplified Chinese, following the system or per-app
 Requirements:
 
 - macOS with a recent Xcode release that can open the project. The current development setup uses Xcode 27.2.
-- An iPhone or simulator running iOS 17 or later.
+- An iPhone or iPad running iOS/iPadOS 17 or later, or a compatible simulator.
 - Python 3 to run the integration harness.
 
-Open `JustProxy.xcodeproj` in Xcode, select the `JustProxy` scheme, and choose an iPhone or simulator. Configure your signing team when building for a physical device. The app uses Apple system frameworks and has no third-party package dependencies.
+Open `JustProxy.xcodeproj` in Xcode, select the `JustProxy` scheme, and choose an iPhone, iPad, or simulator. Configure your signing team when building for a physical device. The app uses Apple system frameworks and has no third-party package dependencies.
+
+The universal app supports native iPad windows in all four orientations. iPhone keeps its portrait layout. The proxy controls and traffic list keep bounded content widths inside the available window. The listener picker opens next to its control as a popover on iPad and as a sheet on iPhone; the privacy page uses an adaptive system sheet.
 
 To build for the simulator from the repository root:
 

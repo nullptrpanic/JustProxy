@@ -6,6 +6,7 @@ struct BackgroundExecutionHarness {
     static func main() {
         var starts = 0
         var ended: [Int] = []
+        var expirationCallbacks = 0
         var expirations: [@MainActor @Sendable () -> Void] = []
         let scenario = CommandLine.arguments.dropFirst().first ?? ""
         var execution: BackgroundExecution? = BackgroundExecution(
@@ -16,7 +17,8 @@ struct BackgroundExecutionHarness {
                 if scenario == "immediate-expiration" { expiration() }
                 return starts
             },
-            endTask: { ended.append($0) }
+            endTask: { ended.append($0) },
+            onExpiration: { expirationCallbacks += 1 }
         )
 
         switch scenario {
@@ -28,12 +30,24 @@ struct BackgroundExecutionHarness {
         case "expiration":
             execution!.begin()
             if let expire = expirations.first { expire() }
+        case "expiration-callback":
+            execution!.begin()
+            if let expire = expirations.first { expire() }
+            if let expire = expirations.first { expire() }
+            print(expirationCallbacks)
         case "renew":
             execution!.begin()
             let oldExpiration = expirations.first
             execution!.renew()
             oldExpiration?()
             print(ended.map(String.init).joined(separator: ","))
+            execution!.end()
+        case "renew-callback":
+            execution!.begin()
+            let oldExpiration = expirations.first
+            execution!.renew()
+            oldExpiration?()
+            print(expirationCallbacks)
             execution!.end()
         case "unavailable", "immediate-expiration":
             execution!.begin()

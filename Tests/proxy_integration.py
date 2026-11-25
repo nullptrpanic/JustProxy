@@ -6,6 +6,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -355,6 +356,51 @@ class ProxyIntegrationTests(unittest.TestCase):
         upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
         self.assertTrue(receive_all(client).endswith(b"\r\n\r\norigin"))
 
+    def test_idle_connect_tunnels_at_128_do_not_break_new_requests(self):
+        self.origin.listen(256)
+        tunnels = []
+        upstreams = []
+        for _ in range(128):
+            client = self.client()
+            client.sendall(b"CONNECT " + self.target + b" HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+            upstream = self.upstream()
+            self.assertEqual(receive_until(client, b"\r\n\r\n"),
+                             b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            tunnels.append(client)
+            upstreams.append(upstream)
+
+        extra = self.client()
+        extra.sendall(b"GET http://" + self.target + b"/after-128 HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+        extra_upstream = self.upstream()
+        self.assertIn(b"GET /after-128 HTTP/1.1\r\n", receive_until(extra_upstream, b"\r\n\r\n"))
+        extra_upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        self.assertTrue(receive_all(extra).endswith(b"\r\n\r\nok"))
+
+    def test_listener_recovery_after_suspension_rebinds_same_port_and_accepts_traffic(self):
+        old_client = self.client()
+        old_client.sendall(b"CONNECT " + self.target + b" HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+        old_upstream = self.upstream()
+        self.assertEqual(receive_until(old_client, b"\r\n\r\n"),
+                         b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+        self.proxy.stdin.write("suspend\ncheck\n")
+        self.proxy.stdin.flush()
+        self.assertEqual(self.proxy_line(), f"READY {self.port}")
+        self.assertEqual(receive_all(old_client), b"")
+        self.assertEqual(receive_all(old_upstream), b"")
+
+        client = self.client()
+        client.sendall(b"GET http://" + self.target + b"/recovered HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+        upstream = self.upstream()
+        forwarded = receive_until(upstream, b"\r\n\r\n")
+        self.assertIn(b"GET /recovered HTTP/1.1\r\n", forwarded)
+        upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        response = receive_all(client)
+        self.assertTrue(response.endswith(b"\r\n\r\nok"))
+        self.assertEqual(self.stop_proxy(), f"STOPPED {len(forwarded)} {len(response)} 2 -")
+
+
+
 
 class IPv6ProxyIntegrationTests(ProxyIntegrationTests):
     family = socket.AF_INET6
@@ -438,6 +484,172 @@ class BackgroundExecutionTests(unittest.TestCase):
 
     def test_releasing_the_owner_ends_the_background_task(self):
         self.assertEqual(self.run_scenario("release"), ["1", "1"])
+
+    def test_expiration_notifies_callback_once(self):
+        self.assertEqual(self.run_scenario("expiration-callback"), ["1", "1", "1"])
+
+    def test_late_expiration_after_renew_does_not_notify_callback(self):
+        self.assertEqual(self.run_scenario("renew-callback"), ["0", "2", "1,2"])
+
+
+class ProxyReliabilityTests(unittest.TestCase):
+    def start_proxy(self, *args):
+        origin = socket.socket(socket.AF_INET)
+        self.addCleanup(origin.close)
+        origin.bind(("127.0.0.1", 0))
+        origin.listen(32)
+        origin.settimeout(4)
+        target = f"127.0.0.1:{origin.getsockname()[1]}".encode()
+
+        proxy = subprocess.Popen(
+            [ProxyIntegrationTests.binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        )
+        def cleanup():
+            if proxy.poll() is None:
+                proxy.kill()
+            proxy.wait(timeout=5)
+            proxy.stdin.close()
+            proxy.stdout.close()
+        self.addCleanup(cleanup)
+        readable, _, _ = select.select([proxy.stdout], [], [], 5)
+        self.assertTrue(readable, "Proxy did not report ready")
+        ready = proxy.stdout.readline().rstrip()
+        self.assertTrue(ready.startswith("READY "), ready)
+        port = int(ready.split()[1])
+        return origin, target, proxy, port
+
+    def connect(self, port):
+        conn = socket.create_connection(("127.0.0.1", port), timeout=4)
+        self.addCleanup(conn.close)
+        return conn
+
+    def accept(self, origin):
+        conn, _ = origin.accept()
+        conn.settimeout(4)
+        self.addCleanup(conn.close)
+        return conn
+
+    def open_tunnel(self, origin, target, port):
+        client = self.connect(port)
+        client.sendall(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+        upstream = self.accept(origin)
+        self.assertEqual(receive_until(client, b"\r\n\r\n"),
+                         b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        return client, upstream
+
+    def test_capacity_evicts_oldest_idle_tunnel_while_preserving_active_tunnel(self):
+        origin, target, _, port = self.start_proxy("--max-peers", "2", "--evict-idle-ms", "150")
+        idle_client, idle_upstream = self.open_tunnel(origin, target, port)
+        time.sleep(0.2)
+        active_client, active_upstream = self.open_tunnel(origin, target, port)
+        active_client.sendall(b"ping")
+        self.assertEqual(receive_until(active_upstream, b"ping"), b"ping")
+
+        fresh = self.connect(port)
+        fresh.sendall(b"GET http://" + target + b"/ok HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+        fresh_upstream = self.accept(origin)
+        self.assertIn(b"GET /ok HTTP/1.1\r\n", receive_until(fresh_upstream, b"\r\n\r\n"))
+        fresh_upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        self.assertTrue(receive_all(fresh).endswith(b"\r\n\r\nok"))
+
+        self.assertEqual(receive_all(idle_client), b"")
+        self.assertEqual(receive_all(idle_upstream), b"")
+
+        active_upstream.sendall(b"pong")
+        self.assertEqual(receive_until(active_client, b"pong"), b"pong")
+
+    def test_half_closed_idle_tunnel_expires_sooner_than_full_idle_tunnel(self):
+        origin, target, _, port = self.start_proxy("--half-close-ms", "200", "--idle-ms", "60000")
+        full_client, full_upstream = self.open_tunnel(origin, target, port)
+        half_client, half_upstream = self.open_tunnel(origin, target, port)
+        half_client.shutdown(socket.SHUT_WR)
+        self.assertEqual(receive_all(half_upstream), b"")
+
+        half_client.settimeout(3)
+        self.assertEqual(receive_all(half_client), b"")
+
+        full_client.sendall(b"alive")
+        self.assertEqual(receive_until(full_upstream, b"alive"), b"alive")
+
+    def test_file_descriptor_limit_helper_preserves_and_sizes_peer_capacity(self):
+        output = subprocess.check_output(
+            [ProxyIntegrationTests.binary, "--fd-limit"], text=True, timeout=5
+        ).splitlines()
+        self.assertEqual(len(output), 2, output)
+        self.assertGreaterEqual(int(output[0]), 256)
+        self.assertEqual(output[1], "64,309,512")
+
+    def test_concurrent_large_downloads_do_not_drop_foreground_requests(self):
+        origin, target, _, port = self.start_proxy()
+        origin.listen(64)
+        payload = bytes(range(256)) * (16 * 1024)  # 4 MiB per download stream
+        expected = hashlib.sha256(payload).digest()
+
+        def serve_origin(expected_connections):
+            def handle(conn):
+                try:
+                    conn.settimeout(10)
+                    first = conn.recv(64)
+                    if first.startswith(b"GET "):
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    else:
+                        conn.sendall(payload)
+                        conn.shutdown(socket.SHUT_WR)
+                finally:
+                    conn.close()
+
+            with ThreadPoolExecutor(max_workers=24) as pool:
+                accepted = []
+                for _ in range(expected_connections):
+                    conn, _ = origin.accept()
+                    accepted.append(pool.submit(handle, conn))
+                for fut in accepted:
+                    fut.result(timeout=15)
+
+        def download_stream():
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            try:
+                conn.sendall(b"CONNECT " + target + b" HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+                head = receive_until(conn, b"\r\n\r\n")
+                _, rest = head.split(b"\r\n\r\n", 1)
+                conn.sendall(b"DL")
+                data = rest + receive_all(conn)
+                conn.shutdown(socket.SHUT_WR)
+                self.assertEqual(len(data), len(payload))
+                self.assertEqual(hashlib.sha256(data).digest(), expected)
+            finally:
+                conn.close()
+
+        def foreground_request():
+            conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+            try:
+                conn.sendall(b"GET http://" + target + b"/fg HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+                self.assertTrue(receive_all(conn).endswith(b"\r\n\r\nok"))
+            finally:
+                conn.close()
+
+        downloads = 4
+        requests = 20
+        with ThreadPoolExecutor(max_workers=26) as pool:
+            server_future = pool.submit(serve_origin, downloads + requests)
+            work = [pool.submit(download_stream) for _ in range(downloads)]
+            work += [pool.submit(foreground_request) for _ in range(requests)]
+            for fut in work:
+                fut.result(timeout=15)
+            server_future.result(timeout=15)
+
+    def test_timer_delay_does_not_kill_actively_transferring_tunnel(self):
+        # A 500ms gap threshold forces the 1s tick to observe elapsed >= suspensionGap
+        # (simulating iOS timer coalescing) while the tunnel is actively sending data.
+        origin, target, _, port = self.start_proxy("--suspension-gap-ms", "500")
+        client, upstream = self.open_tunnel(origin, target, port)
+        for i in range(9):
+            token = f"msg-{i}".encode()
+            client.sendall(token)
+            self.assertEqual(receive_until(upstream, token), token)
+            upstream.sendall(token)
+            self.assertEqual(receive_until(client, token), token)
+            time.sleep(0.15)
 
 
 class InterfaceTypeTests(unittest.TestCase):

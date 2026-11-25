@@ -45,7 +45,14 @@ struct ContentView: View {
             .ignoresSafeArea()
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
-            if phase == .active { model.didBecomeActive() }
+            switch phase {
+            case .active:
+                model.didBecomeActive()
+            case .background:
+                model.didEnterBackground()
+            default:
+                break
+            }
         }
         .task(id: model.isListeningOnCellular) {
             if model.isListeningOnCellular { await model.watchNetworks() }
@@ -217,9 +224,6 @@ private struct ProxyHomeView: View {
         .padding(.bottom, 18)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: running)
         .onChange(of: model.state.endpoint) { _, _ in copied = false }
-        .sheet(isPresented: $showingListenerPicker) {
-            ListenerPickerView(model: model, palette: palette)
-        }
     }
 
     private var listenerPickerButton: some View {
@@ -248,6 +252,10 @@ private struct ProxyHomeView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Listen on")
         .accessibilityValue(title)
+        .popover(isPresented: $showingListenerPicker, attachmentAnchor: .rect(.bounds)) {
+            ListenerPickerView(model: model, palette: palette)
+                .presentationCompactAdaptation(UIDevice.current.userInterfaceIdiom == .pad ? .popover : .sheet)
+        }
     }
 
     private var powerDial: some View {

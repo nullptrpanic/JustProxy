@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ListenerPickerView: View {
     let model: ProxyModel
@@ -36,9 +37,10 @@ struct ListenerPickerView: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 20)
+        .frame(idealWidth: 360, idealHeight: preferredHeight)
         .foregroundStyle(palette.text)
         .presentationDetents(detents)
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(UIDevice.current.userInterfaceIdiom == .pad ? .hidden : .visible)
         .presentationCornerRadius(24)
         .presentationBackground(palette.surface)
         .task { await model.watchNetworks() }
@@ -50,13 +52,18 @@ struct ListenerPickerView: View {
 
     private var detents: Set<PresentationDetent> {
         guard !dynamicTypeSize.isAccessibilitySize else { return [.large] }
+        return [.height(preferredHeight), .large]
+    }
+
+    private var preferredHeight: CGFloat {
+        guard !dynamicTypeSize.isAccessibilitySize else { return 560 }
         let networks = model.networks
         let dataRowWithoutAddress = hasCellularOptions && networks.cellularAddress == nil
         let rows = 1 + networks.addresses.count + networks.standbyServiceIDs.count + (dataRowWithoutAddress ? 1 : 0)
         let cellularHeading: CGFloat = hasCellularOptions ? 26 : 0
         let footer: CGFloat = networks.addresses.isEmpty ? 48 : 0
         let height = 88 + CGFloat(rows) * (rowHeight + rowSpacing) + cellularHeading + footer
-        return [.height(min(height, 420)), .large]
+        return min(height, 420)
     }
 
     private var header: some View {
@@ -82,7 +89,9 @@ struct ListenerPickerView: View {
         let networks = model.networks
         let dataAddress = networks.cellularAddress
         if hasCellularOptions {
-            Text("Cellular · This iPhone")
+            Text(UIDevice.current.userInterfaceIdiom == .pad
+                 ? String(localized: "Cellular · This iPad")
+                 : String(localized: "Cellular · This iPhone"))
                 .font(.caption)
                 .foregroundStyle(palette.secondary)
                 .accessibilityAddTraits(.isHeader)
@@ -160,7 +169,7 @@ extension ListenerAddress.Kind {
         switch self {
         case .hotspot: "personalhotspot"
         case .wifi: "wifi"
-        case .cellular: "iphone"
+        case .cellular: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
         }
     }
 

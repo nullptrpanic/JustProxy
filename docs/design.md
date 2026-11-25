@@ -4,7 +4,9 @@ This document describes the current implementation. It records existing behavior
 
 ## Product scope
 
-JustProxy is an explicit HTTP proxy running inside an iPhone app. Its main screen exposes one power control, listener selection, and a copyable endpoint. A separate traffic screen shows real session statistics. The question mark opens an offline privacy explanation with a link to the public policy.
+JustProxy is an explicit HTTP proxy running inside a universal iPhone and iPad app. Its main screen exposes one power control, listener selection, and a copyable endpoint. A separate traffic screen shows real session statistics. The question mark opens an offline privacy explanation with a link to the public policy.
+
+The build targets both device families so iPad uses a native app window instead of iPhone compatibility mode. iPhone supports portrait orientation; iPad supports all four orientations and window resizing without opting out of multitasking. Existing bounded content widths and scrollable pages adapt to the available window. The listener picker is anchored to its selection control as a popover on iPad and adapts to a sheet on iPhone. The privacy page uses an adaptive system sheet. Cellular device labels and icons follow the actual device family.
 
 Clients must configure the proxy themselves. Personal Hotspot is optional. JustProxy does not implement a VPN, transparent interception, SOCKS, UDP relay, TLS interception, or proxy authentication.
 
@@ -49,7 +51,7 @@ An ordinary HTTP connection handles one request/response exchange and closes; pi
 
 Reads use a minimum of one byte and a maximum of 128 KiB. The maximum bounds each receive operation; the connection does not wait to fill 128 KiB before forwarding. Fixed-length and chunked body parsing release consumed data as transfers grow, including when a single HTTP chunk spans many receive operations.
 
-The server accepts up to 128 concurrent connections. Idle connections expire after 20 seconds before upstream readiness or 180 seconds after readiness.
+The server raises the process soft file-descriptor limit when permitted and sizes its concurrent connection cap within the available descriptor budget (up to 512 peers). When at capacity, it reclaims the oldest idle half-closed or stale idle connection before rejecting new traffic, while preserving active transfers. TCP connections enable `TCP_NODELAY` and TCP keepalive; idle connections expire using a continuous clock after 20 seconds before upstream readiness, 15 seconds when half-closed and idle, or 180 seconds after readiness.
 
 ## Traffic and privacy
 
@@ -61,9 +63,9 @@ The app uses a local-network usage description. It has no location permission, S
 
 ## Background execution
 
-Starting the proxy requests a finite UIKit background task. Switching apps does not intentionally stop the listener. Expiration ends the background task without automatically creating a replacement or explicitly closing the proxy.
+While the proxy is active in the foreground, the app disables the idle screen timer so long transfers are not interrupted by automatic screen lock. Starting the proxy also requests a finite UIKit background task. Switching apps does not intentionally stop the listener. Expiration ends the background task without automatically creating a replacement and marks the session for listener recovery.
 
-iOS may then suspend or terminate the process. Returning to the foreground validates the listener and renews the finite background task. This design does not guarantee continuous background availability.
+iOS may then suspend or terminate the process. Returning to the foreground (or detecting a process-suspension clock jump or transient listener failure while the bound address remains assigned) rebinds the listener on the same port with local endpoint reuse enabled and renews the finite background task. This design does not guarantee continuous background availability.
 
 ## Public website and project documentation
 

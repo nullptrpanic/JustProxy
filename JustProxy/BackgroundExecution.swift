@@ -2,15 +2,18 @@
 final class BackgroundExecution {
     private let beginTask: (@escaping @MainActor @Sendable () -> Void) -> Int?
     private let endTask: (Int) -> Void
+    var onExpiration: @MainActor () -> Void
     private var identifier: Int?
     private var generation: UInt = 0
 
     init(
         beginTask: @escaping (@escaping @MainActor @Sendable () -> Void) -> Int?,
-        endTask: @escaping (Int) -> Void
+        endTask: @escaping (Int) -> Void,
+        onExpiration: @escaping @MainActor () -> Void = {}
     ) {
         self.beginTask = beginTask
         self.endTask = endTask
+        self.onExpiration = onExpiration
     }
 
     deinit {
@@ -24,6 +27,7 @@ final class BackgroundExecution {
         let started = beginTask { [weak self] in
             guard let self, self.generation == requestGeneration else { return }
             self.end()
+            self.onExpiration()
         }
         if generation == requestGeneration {
             identifier = started

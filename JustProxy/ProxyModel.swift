@@ -47,6 +47,7 @@ final class ProxyModel {
     @ObservationIgnored private let cellularMonitor = NWPathMonitor(requiredInterfaceType: .cellular)
     @ObservationIgnored private let telephony = CTTelephonyNetworkInfo()
     @ObservationIgnored private let backgroundExecution: BackgroundExecution
+    @ObservationIgnored private let setIdleTimerDisabled: @MainActor (Bool) -> Void
     @ObservationIgnored private var server: ProxyServer?
     @ObservationIgnored private var sessionID: UUID?
     @ObservationIgnored private var sessionStarted = false
@@ -54,6 +55,7 @@ final class ProxyModel {
 
     init() {
         let application = UIApplication.shared
+        setIdleTimerDisabled = { application.isIdleTimerDisabled = $0 }
         backgroundExecution = BackgroundExecution(
             beginTask: { expiration in
                 let identifier = application.beginBackgroundTask(
@@ -62,6 +64,9 @@ final class ProxyModel {
             },
             endTask: { application.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: $0)) }
         )
+        backgroundExecution.onExpiration = { [weak self] in
+            self?.server?.markSuspended()
+        }
         cellularMonitor.start(queue: DispatchQueue(label: "JustProxy.cellular"))
     }
 
@@ -72,8 +77,14 @@ final class ProxyModel {
     func didBecomeActive() {
         refreshNetworks()
         guard state == .starting || state.endpoint != nil else { return }
+        setIdleTimerDisabled(true)
         server?.validateListener()
         backgroundExecution.renew()
+    }
+
+    func didEnterBackground() {
+        guard state == .starting || state.endpoint != nil else { return }
+        backgroundExecution.begin()
     }
 
     var isListeningOnCellular: Bool {
@@ -154,6 +165,7 @@ final class ProxyModel {
             }
         }
         self.server = server
+        setIdleTimerDisabled(true)
         backgroundExecution.begin()
         server.start()
     }
@@ -172,6 +184,7 @@ final class ProxyModel {
         case .stopped(let snapshot, let failure):
             if sessionStarted { traffic = snapshot }
             backgroundExecution.end()
+            setIdleTimerDisabled(false)
             server = nil
             sessionID = nil
             sessionStarted = false

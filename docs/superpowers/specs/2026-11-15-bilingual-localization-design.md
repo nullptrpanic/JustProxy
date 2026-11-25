@@ -51,7 +51,7 @@ Within the selected approach, use native string catalogs for the app and small, 
 
 Prepare a complete Chinese localization and a complete English localization, each with matching descriptions, subtitles, keywords, release notes, support/privacy destinations, and independently uploaded screenshots.
 
-Use `en-US` for the US storefront and `en-GB` for international storefronts that support English (U.K.). Include `en-AU` and `en-CA` to provide explicit English assets for those storefront language variants while the primary metadata locale remains Chinese. These locales share English copy and screenshot assets and do not require separate app binaries.
+Maintain exactly two App Store localizations: English (U.S., `en-US`) and Simplified Chinese (`zh-Hans`). The user explicitly limited the scope to these two localizations after the initial submission; remove the duplicate British, Canadian, and Australian English metadata and screenshot sets. Regional language preferences still resolve to the existing English app and website translation. Storefront fallback remains subject to Apple's rules and the configured primary locale.
 
 Capture actual screens from the localized app. Each language should cover the same three useful states:
 
@@ -67,7 +67,7 @@ After the binary is bilingual, update the English description's current Chinese-
 
 Apple requires the destination primary language and independently uploaded screenshots in that language to have passed review in a previous version. The existing English metadata is approved, but its inherited Chinese screenshots do not satisfy the independent English screenshot prerequisite.
 
-1. Prepare a bilingual binary and submit matching Chinese/English store text and independent screenshots in the next authorized release. Include international English metadata as needed for storefront coverage while the primary locale is still Chinese.
+1. Prepare a bilingual binary and submit matching `zh-Hans` and `en-US` store text and independent screenshots in the next authorized release. Keep only these two store localizations while the primary locale is still Chinese.
 2. After Apple approves the English screenshot assets, change the primary metadata locale to English in a subsequent eligible update. Keep the Simplified Chinese localization for China mainland. Verify API eligibility rather than bypassing it or assuming approval alone is sufficient.
 3. Verify the published presentation by storefront and language separately. An English default is not a guarantee that every user outside China sees English; Apple may select an available Chinese localization for that user's preferences.
 

@@ -115,6 +115,23 @@
         }
       }
     },
+    "Cellular · This iPad": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cellular · This iPad"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "蜂窝 · 本机 iPad"
+          }
+        }
+      }
+    },
     "Cellular · This iPhone": {
       "extractionState": "manual",
       "localizations": {
@@ -1084,19 +1101,19 @@
         }
       }
     },
-    "When the proxy is running, JustProxy processes client requests on your iPhone and forwards them to their requested destinations. Destination services and networks may process these requests under their own privacy policies. HTTPS CONNECT traffic is relayed through tunnels; JustProxy does not install certificates to decrypt HTTPS.": {
+    "When the proxy is running, JustProxy processes client requests on your device and forwards them to their requested destinations. Destination services and networks may process these requests under their own privacy policies. HTTPS CONNECT traffic is relayed through tunnels; JustProxy does not install certificates to decrypt HTTPS.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When the proxy is running, JustProxy processes client requests on your iPhone and forwards them to their requested destinations. Destination services and networks may process these requests under their own privacy policies. HTTPS CONNECT traffic is relayed through tunnels; JustProxy does not install certificates to decrypt HTTPS."
+            "value": "When the proxy is running, JustProxy processes client requests on your device and forwards them to their requested destinations. Destination services and networks may process these requests under their own privacy policies. HTTPS CONNECT traffic is relayed through tunnels; JustProxy does not install certificates to decrypt HTTPS."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开启代理后，JustProxy 在你的 iPhone 上处理客户端请求，并转发到请求指定的目标服务器。目标服务和所用网络可能按各自的隐私政策处理这些请求。HTTPS CONNECT 使用隧道转发，JustProxy 不安装用于解密 HTTPS 的证书。"
+            "value": "开启代理后，JustProxy 在你的设备上处理客户端请求，并转发到请求指定的目标服务器。目标服务和所用网络可能按各自的隐私政策处理这些请求。HTTPS CONNECT 使用隧道转发，JustProxy 不安装用于解密 HTTPS 的证书。"
           }
         }
       }

@@ -4,7 +4,7 @@ import Network
 @main
 struct ProxyHarness {
     static func main() {
-        let arguments = CommandLine.arguments.dropFirst()
+        let arguments = Array(CommandLine.arguments.dropFirst())
         switch arguments.first {
         case "--listener-addresses":
             printListenerAddresses()
@@ -15,23 +15,61 @@ struct ProxyHarness {
         case "--ipv6-selection":
             printIPv6Selection()
             return
+        case "--fd-limit":
+            printFileDescriptorLimits()
+            return
         default:
             break
         }
 
+        var useIPv6 = false
+        var explicitInterface: String?
+        var explicitPort: UInt16 = 0
+        var configuration = ProxyServer.Configuration()
+
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            switch arg {
+            case "--ipv6":
+                useIPv6 = true
+            case "--interface" where index + 1 < arguments.count:
+                index += 1
+                explicitInterface = arguments[index]
+            case "--max-peers" where index + 1 < arguments.count:
+                index += 1
+                configuration.maxPeers = Int(arguments[index])
+            case "--evict-idle-ms" where index + 1 < arguments.count:
+                index += 1
+                if let ms = Int(arguments[index]) { configuration.evictableIdleAge = .milliseconds(ms) }
+            case "--half-close-ms" where index + 1 < arguments.count:
+                index += 1
+                if let ms = Int(arguments[index]) { configuration.timeouts.halfClosed = .milliseconds(ms) }
+            case "--idle-ms" where index + 1 < arguments.count:
+                index += 1
+                if let ms = Int(arguments[index]) { configuration.timeouts.idle = .milliseconds(ms) }
+            case "--suspension-gap-ms" where index + 1 < arguments.count:
+                index += 1
+                if let ms = Int(arguments[index]) { configuration.suspensionGap = .milliseconds(ms) }
+            default:
+                if let port = UInt16(arg) { explicitPort = port }
+            }
+            index += 1
+        }
+
         let started = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
-        let loopback = arguments.first == "--ipv6" ? "::1" : "127.0.0.1"
+        let loopback = useIPv6 ? "::1" : "127.0.0.1"
         guard let localAddress = LocalAddress.addresses().first(where: { "\($0.address)" == loopback })?.address else {
             write("UNAVAILABLE \(loopback)")
             return
         }
         let interface =
-            arguments.first == "--interface"
-            ? arguments.dropFirst().first
-            : LocalAddress.addresses().first { $0.address == localAddress }?.interface
-        let port = arguments.first.flatMap(UInt16.init) ?? 0
-        let server = ProxyServer(address: localAddress, interface: interface, port: port) { event in
+            explicitInterface
+            ?? LocalAddress.addresses().first { $0.address == localAddress }?.interface
+        let server = ProxyServer(
+            address: localAddress, interface: interface, port: explicitPort, configuration: configuration
+        ) { event in
             switch event {
             case .ready(let port):
                 write("READY \(port)")
@@ -47,8 +85,15 @@ struct ProxyHarness {
         }
         server.start()
         started.wait()
-        while let command = readLine(), command == "check" {
-            server.validateListener()
+        while let command = readLine(), !command.isEmpty {
+            switch command {
+            case "check":
+                server.validateListener()
+            case "suspend":
+                server.markSuspended()
+            default:
+                break
+            }
         }
         server.stop()
         stopped.wait()
@@ -56,6 +101,15 @@ struct ProxyHarness {
 
     private static func write(_ line: String) {
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
+    }
+
+    private static func printFileDescriptorLimits() {
+        let raised = ProcessFileLimits.raiseSoftLimit()
+        let recommended = [256, 1024, 2048].map {
+            String(ProcessFileLimits.recommendedMaxPeers(fileDescriptorLimit: $0))
+        }.joined(separator: ",")
+        write("\(raised)")
+        write(recommended)
     }
 
     private static func printListenerAddresses() {
