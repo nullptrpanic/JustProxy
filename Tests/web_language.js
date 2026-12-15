@@ -13,7 +13,9 @@ const cases = [
   ['', [], 'en'],
   ['?lang=en', ['zh-CN'], 'en'],
   ['?lang=zh', ['en-US'], 'zh'],
-  ['?lang=invalid', ['en-GB'], 'en'],
+  ['?lang=invalid', ['zh-CN'], 'zh'],
+  ['', ['zh_Hans_CN', 'en-GB'], 'zh'],
+  ['', ['en_GB', 'zh-CN'], 'en'],
   ['', ['ZH-hant-TW'], 'zh'],
 ];
 for (const surface of ['website', 'guide']) {
@@ -21,9 +23,10 @@ for (const surface of ['website', 'guide']) {
   const source = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
   const script = surface === 'guide' ? source.match(/<script id="jp-language">([\s\S]*?)<\/script>/)?.[1] : source;
   assert.ok(script, `${surface} must support visitor language selection`);
-  const context = { URLSearchParams, navigator: { languages: ['en-US'] }, location: { search: '' }, document: { documentElement: { dataset: {} }, addEventListener() {} } };
+  const context = { URLSearchParams, navigator: { languages: [], language: 'zh-CN' }, location: { search: '' }, document: { documentElement: { dataset: {} }, addEventListener() {} } };
   vm.createContext(context);
   vm.runInContext(script, context);
+  assert.equal(context.document.documentElement.lang, 'zh-Hans', surface + ' fallback to navigator.language');
   for (const [search, preferences, expected] of cases) {
     assert.equal(context.justProxyLanguage(search, preferences), expected, `${surface}: ${search} / ${preferences}`);
   }

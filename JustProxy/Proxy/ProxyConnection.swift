@@ -19,8 +19,9 @@ extension NWParameters {
     }
 }
 
-// The server's serial queue owns both connections and all per-client state.
-final class ProxyConnection {
+// The server owns each peer on one serial queue. Network delivers all callbacks on
+// that same queue. Check queue confinement at the entry points used by the server.
+final class ProxyConnection: @unchecked Sendable {
     enum Direction {
         case upload
         case download
@@ -53,16 +54,38 @@ final class ProxyConnection {
     private var buffer = Data()
     private var requestBody: HTTPBody?
     private var response: HTTPResponseStream?
-    private var responseStarted = false
     private var upstreamReady = false
     private var uploadEnded = false
     private var downloadEnded = false
     private var pendingClientWrites = 0
+    private var pendingUpstreamWrites = 0
     private var closing = false
     private var finished = false
+    private let acceptedAt = ContinuousClock.now
     private var lastActivity = ContinuousClock.now
 
-    var isHalfClosed: Bool { uploadEnded != downloadEnded }
+    var isHalfClosed: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return uploadEnded != downloadEnded
+    }
+
+    var canEvictWhenIdle: Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        // A quiet HTTP origin or a backpressured send still has work in progress.
+        return !closing && response == nil && pendingClientWrites == 0 && pendingUpstreamWrites == 0
+            && (upstream == nil || upstreamReady)
+    }
+
+    func hasActivity(after instant: ContinuousClock.Instant) -> Bool {
+        dispatchPrecondition(condition: .onQueue(queue))
+        return lastActivity > instant
+    }
+
+    private var finalResponseStarted: Bool {
+        // A ready CONNECT tunnel has no HTTP response parser. Interim 1xx replies are not final.
+        guard let response else { return upstreamReady }
+        return response.finalStatus != nil
+    }
 
     init(
         client: NWConnection,
@@ -85,6 +108,7 @@ final class ProxyConnection {
     }
 
     func start() {
+        dispatchPrecondition(condition: .onQueue(queue))
         client.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
@@ -102,6 +126,7 @@ final class ProxyConnection {
     }
 
     func finish() {
+        dispatchPrecondition(condition: .onQueue(queue))
         guard !finished else { return }
         finished = true
         cancelWaitingTimer()
@@ -113,21 +138,16 @@ final class ProxyConnection {
     }
 
     func idleDuration(at now: ContinuousClock.Instant) -> Duration {
-        lastActivity.duration(to: now)
+        dispatchPrecondition(condition: .onQueue(queue))
+        return lastActivity.duration(to: now)
     }
 
     func expireIfIdle(at now: ContinuousClock.Instant) {
-        let limit: Duration
-        if !upstreamReady {
-            limit = timeouts.preReady
-        } else if isHalfClosed {
-            limit = timeouts.halfClosed
-        } else {
-            limit = timeouts.idle
-        }
-        if idleDuration(at: now) >= limit {
-            finish()
-        }
+        dispatchPrecondition(condition: .onQueue(queue))
+        // Partial header reads must not keep a connection slot forever.
+        let since = upstream == nil ? acceptedAt : lastActivity
+        let limit = upstreamReady ? (isHalfClosed ? timeouts.halfClosed : timeouts.idle) : timeouts.preReady
+        if since.duration(to: now) >= limit { finish() }
     }
 
     private func readHeader() {
@@ -166,14 +186,12 @@ final class ProxyConnection {
         if NWEndpoint.Host(request.host) == listenAddress, request.port == listenPort {
             guard request.path != nil else { throw HTTPMessageError.malformed }
             if request.method == "GET" || request.method == "HEAD" {
-                guard request.framing == .none || request.framing == .fixed(0) else {
-                    throw HTTPMessageError.malformed
-                }
+                guard request.body.finished else { throw HTTPMessageError.malformed }
             }
             buffer.removeAll()
             closing = true
             let reply = ConnectionGuide.response(to: request, address: listenAddress, port: listenPort)
-            write(reply, to: client, final: true) { [weak self] in self?.finish() }
+            write(reply, to: client, final: true)
             return
         }
         guard let port = NWEndpoint.Port(rawValue: request.port) else { throw HTTPMessageError.malformed }
@@ -224,7 +242,6 @@ final class ProxyConnection {
     }
 
     private func startTunnel(_ initialData: Data, eof: Bool, upstream: NWConnection) {
-        responseStarted = true
         write(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8), to: client) { [weak self] in
             guard let self else { return }
             self.readTunnel(from: upstream, to: self.client, direction: .download)
@@ -249,6 +266,8 @@ final class ProxyConnection {
             if failed {
                 if direction == .upload { self.finish() } else { self.upstreamFailed() }
             } else if eof {
+                // An empty FIN starts a new grace period for the remaining direction.
+                self.lastActivity = .now
                 switch direction {
                 case .upload: self.uploadEnded = true
                 case .download: self.downloadEnded = true
@@ -263,15 +282,16 @@ final class ProxyConnection {
     private func startHTTP(
         _ request: HTTPProxyRequest, head: Data, initialData: Data, eof: Bool, upstream: NWConnection
     ) {
-        requestBody = HTTPBody(request.framing)
-        response = HTTPResponseStream(requestMethod: request.method)
+        response = HTTPResponseStream(request: request)
         do {
+            var body = request.body
             var message = head
-            message.append(try requestBody!.consume(initialData, eof: eof))
+            message.append(try body.consume(initialData, eof: eof))
+            requestBody = body
             write(message, to: upstream, direction: .upload) { [weak self] in
-                self?.readResponse(from: upstream)
                 self?.readRequestBody(to: upstream)
             }
+            readResponse(from: upstream)
         } catch {
             reject(.badRequest)
         }
@@ -282,7 +302,7 @@ final class ProxyConnection {
         read(from: client) { [weak self] data, eof, failed in
             guard let self else { return }
             do {
-                let body = try self.requestBody!.consume(data, eof: eof)
+                guard let body = try self.requestBody?.consume(data, eof: eof) else { return }
                 self.write(body, to: upstream, direction: .upload) { [weak self] in
                     guard let self else { return }
                     if failed {
@@ -292,7 +312,11 @@ final class ProxyConnection {
                     }
                 }
             } catch {
-                if self.responseStarted || failed { self.finish() } else { self.reject(.badRequest) }
+                if failed {
+                    self.finish()
+                } else if !self.finalResponseStarted {
+                    self.reject(.badRequest)
+                }
             }
         }
     }
@@ -301,9 +325,13 @@ final class ProxyConnection {
         read(from: upstream) { [weak self] data, eof, failed in
             guard let self else { return }
             do {
-                let output = try self.response!.consume(data, eof: eof)
-                let final = self.response!.finished
-                if !output.isEmpty { self.responseStarted = true }
+                guard let output = try self.response?.consume(data, eof: eof) else { return }
+                let final = self.response?.finished == true
+                if let status = self.response?.finalStatus, status >= 300, self.requestBody?.finished == false {
+                    // Stop a rejected upload, including any outstanding client read, and drain the reply.
+                    self.requestBody = nil
+                    self.write(Data(), to: upstream, direction: .upload, final: true)
+                }
                 self.write(output, to: self.client, direction: .download, final: final) { [weak self] in
                     guard let self else { return }
                     if final {
@@ -320,7 +348,7 @@ final class ProxyConnection {
         }
     }
 
-    private func read(from connection: NWConnection, completion: @escaping (Data, Bool, Bool) -> Void) {
+    private func read(from connection: NWConnection, completion: @escaping @Sendable (Data, Bool, Bool) -> Void) {
         guard !finished, !closing else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, eof, error in
             guard let self, !self.finished, !self.closing else { return }
@@ -340,22 +368,29 @@ final class ProxyConnection {
         to connection: NWConnection,
         direction: Direction? = nil,
         final: Bool = false,
-        completion: @escaping () -> Void
+        completion: @escaping @Sendable () -> Void = {}
     ) {
         guard !finished else { return }
         if data.isEmpty, !final {
             completion()
             return
         }
-        if connection === client { pendingClientWrites += 1 }
+        if connection === client { pendingClientWrites += 1 } else { pendingUpstreamWrites += 1 }
         connection.send(
             content: data.isEmpty ? nil : data,
             contentContext: final ? .finalMessage : .defaultMessage,
             isComplete: true,
             completion: .contentProcessed { [weak self] error in
                 guard let self, !self.finished else { return }
-                if connection === self.client { self.pendingClientWrites -= 1 }
+                if connection === self.client {
+                    self.pendingClientWrites -= 1
+                } else {
+                    self.pendingUpstreamWrites -= 1
+                }
                 if error != nil {
+                    // An origin may close its read side before its response is delivered.
+                    // Once response reads are in flight, only that path decides the HTTP result.
+                    if direction == .upload, self.response != nil { return }
                     if connection === self.client { self.finish() } else { self.upstreamFailed() }
                     return
                 }
@@ -375,7 +410,7 @@ final class ProxyConnection {
     private func upstreamFailed() {
         guard !closing else { return }
         cancelWaitingTimer()
-        if responseStarted {
+        if finalResponseStarted {
             closing = true
             upstream?.stateUpdateHandler = nil
             upstream?.cancel()
@@ -393,9 +428,7 @@ final class ProxyConnection {
         upstream?.stateUpdateHandler = nil
         upstream?.cancel()
         let message = "HTTP/1.1 \(status.rawValue)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        write(Data(message.utf8), to: client, final: true) { [weak self] in
-            self?.finish()
-        }
+        write(Data(message.utf8), to: client, final: true)
     }
 
     private func scheduleWaitingTimeout() {

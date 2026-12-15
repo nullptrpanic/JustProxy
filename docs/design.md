@@ -15,7 +15,8 @@ Clients must configure the proxy themselves. Personal Hotspot is optional. JustP
 | Component | Responsibility |
 | --- | --- |
 | `JustProxyApp` and SwiftUI views | App lifecycle integration, proxy controls, network picker, traffic, and privacy presentation |
-| `ProxyModel` | Main-actor observable state, selected listener, session identity, and server event handling |
+| `ProxyModel` | Network discovery, listener selection, and platform resource management |
+| `ProxySession` | Main-actor session identity, listener state transitions, and traffic snapshots |
 | `LocalAddress` and `InterfaceTypes.h` | Enumerate active IPv4/IPv6 interfaces and identify infrastructure Wi-Fi interfaces |
 | `ListenerNetworks` | Classify and order supported listener choices and resolve a selected address |
 | `ProxyServer` | Own the listener, accepted peers, session counters, and periodic state validation on a serial queue |
@@ -26,7 +27,7 @@ Clients must configure the proxy themselves. Personal Hotspot is optional. JustP
 
 ## Listener and session lifecycle
 
-The model transitions through `off`, `starting`, `running`, and `stopping`. A listener-ready event is required before showing the proxy as running. Each start creates a new session identity so delayed events from an older session cannot affect a new one.
+The model tracks startup, normal operation, listener recovery, shutdown, and the idle state. During recovery, users can stop the session and see current totals. The address reappears when the listener is ready. A listener-ready event is required before showing the proxy as running. Each start creates a new session identity so delayed events from an older session cannot affect a new one.
 
 The server binds to the selected IP address and interface on port `8080`, using `NWEndpoint.Host` for both address families. Automatic selection prefers a detected hotspot, then infrastructure Wi-Fi, then the active cellular interface. On each interface, configured IPv4 choices remain preferred, followed by IPv6 unicast and finally self-assigned IPv4 (`169.254.*`). Hotspot detection uses known interface/address heuristics because there is no public Personal Hotspot interface type.
 
@@ -34,14 +35,14 @@ Unspecified, loopback, multicast, IPv4-mapped IPv6, and IPv6 link-local addresse
 
 The picker excludes loopback addresses and does not classify point-to-point VPN tunnels as Wi-Fi. It does not read SSIDs. Cellular metadata identifies the current data line and radio generation; standby lines do not provide independent listening endpoints.
 
-The server validates that its bound address still exists. An invalid address or listener failure clears the running state. Returning to the foreground revalidates the existing listener. Stopping closes the listener and every accepted connection. A fresh app process starts with the proxy off.
+The server validates that its bound address still exists. A cellular session keeps its bound address when a higher-priority address appears on the same interface and data line. Loss of the address, an interface or data line change, or an unrecoverable listener failure stops the session. Returning to the foreground revalidates the existing listener. Stopping closes the listener and every accepted connection. A fresh app process starts with the proxy off.
 
 ## Request flow
 
 1. `NWListener` accepts a TCP client and creates a `ProxyConnection` on the server's serial queue.
 2. The connection parses the HTTP header and validates the destination and body framing.
 3. Requests addressed to the bound local endpoint are handled by the bundled setup guide. They do not create an upstream connection or increment proxy traffic counters.
-4. An ordinary proxy request opens a TCP connection to the requested host and port using system routing. Hop-by-hop headers are removed and message boundaries are enforced.
+4. An ordinary proxy request opens a TCP connection to the requested host and port using system routing. Connection-specific fields are removed from headers and trailers. Informational replies are distinct from the final response. An early rejection stops the upload while the response drains. For HTTP/1.0 clients the proxy suppresses informational replies and decodes chunked bodies as a stream.
 5. A CONNECT request receives a successful tunnel response after the upstream connection is ready, then relays bytes in both directions. Early tunnel bytes and TCP half-close are preserved.
 6. Send completions control subsequent reads, bounding queued data. Buffered bytes are drained before terminal I/O conditions close a connection.
 
@@ -51,7 +52,7 @@ An ordinary HTTP connection handles one request/response exchange and closes; pi
 
 Reads use a minimum of one byte and a maximum of 128 KiB. The maximum bounds each receive operation; the connection does not wait to fill 128 KiB before forwarding. Fixed-length and chunked body parsing release consumed data as transfers grow, including when a single HTTP chunk spans many receive operations.
 
-The server raises the process soft file-descriptor limit when permitted and sizes its concurrent connection cap within the available descriptor budget (up to 512 peers). When at capacity, it reclaims the oldest idle half-closed or stale idle connection before rejecting new traffic, while preserving active transfers. TCP connections enable `TCP_NODELAY` and TCP keepalive; idle connections expire using a continuous clock after 20 seconds before upstream readiness, 15 seconds when half-closed and idle, or 180 seconds after readiness.
+The server raises the process soft file-descriptor limit when permitted and sizes its concurrent connection cap within the available descriptor budget (up to 512 peers). At capacity, the server first reclaims idle half-closed tunnels, then stale tunnels or idle clients awaiting a header. Pending HTTP exchanges, upstream handshakes, and writes in progress keep their normal deadlines. Clients have 20 seconds to finish a header. Upstream setup has its own 20-second idle budget. TCP connections use keepalive and `TCP_NODELAY`. Established connections expire after 180 idle seconds. A half-close starts a fresh 15-second idle interval for the remaining direction.
 
 ## Traffic and privacy
 
@@ -65,7 +66,7 @@ The app uses a local-network usage description. It has no location permission, S
 
 While the proxy is active in the foreground, the app disables the idle screen timer so long transfers are not interrupted by automatic screen lock. Starting the proxy also requests a finite UIKit background task. Switching apps does not intentionally stop the listener. Expiration ends the background task without automatically creating a replacement and marks the session for listener recovery.
 
-iOS may then suspend or terminate the process. Returning to the foreground (or detecting a process-suspension clock jump or transient listener failure while the bound address remains assigned) rebinds the listener on the same port with local endpoint reuse enabled and renews the finite background task. This design does not guarantee continuous background availability.
+iOS may then suspend or terminate the process. Returning to the foreground (or detecting a process-suspension clock jump or transient listener failure while the bound address remains assigned) rebinds the listener on the same port with local endpoint reuse enabled and renews the finite background task. A delayed timer alone leaves existing tunnels intact. After a background task expires, recovery clears stale peers but keeps connections that have since transferred data. This design does not guarantee continuous background availability.
 
 ## Public website and project documentation
 
@@ -81,6 +82,6 @@ Project documentation belongs in `docs/` and is written in English. Historical l
 
 ## Verification boundaries
 
-`python3 Tests/proxy_integration.py` compiles native harnesses and checks protocol behavior with real IPv4 and IPv6 loopback sockets, along with listener-selection and background-task lifecycle cases. All generated files stay under `build/Tests/`.
+`python3 Tests/proxy_integration.py` compiles native harnesses and checks protocol behavior with real IPv4 and IPv6 loopback sockets, along with listener selection, session recovery, traffic retention, and background-task lifecycle cases. Run `node Tests/web_language.js` to check language selection in the bundled guide and public website. All generated files stay under `build/Tests/`.
 
 Physical-device testing is still needed for DNS64/NAT64 Wi-Fi, carrier reachability, hotspot behavior, actual VPN routing, and iOS background suspension. Loopback tests do not establish those behaviors. Follow Apple's [IPv6-only network testing guidance](https://developer.apple.com/support/ipv6/) with cellular data disabled to verify the complete device path.

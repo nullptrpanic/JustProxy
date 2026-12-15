@@ -49,7 +49,12 @@ struct BackgroundExecutionHarness {
             oldExpiration?()
             print(expirationCallbacks)
             execution!.end()
-        case "unavailable", "immediate-expiration":
+        case "immediate-expiration":
+            execution!.begin()
+            print(ended.map(String.init).joined(separator: ","))
+            print(expirationCallbacks)
+            execution!.end()
+        case "unavailable":
             execution!.begin()
             execution!.end()
         case "release":

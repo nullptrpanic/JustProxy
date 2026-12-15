@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import os
+import resource
 import select
 import shutil
 import socket
@@ -49,14 +51,21 @@ class ProxyIntegrationTests(unittest.TestCase):
             [self.binary, *self.arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
         )
         self.addCleanup(self.cleanup_proxy)
+        self.pending_output = b""
         ready = self.proxy_line()
         self.assertTrue(ready.startswith("READY "), ready)
         self.port = int(ready.split()[1])
 
     def proxy_line(self):
-        readable, _, _ = select.select([self.proxy.stdout], [], [], 5)
-        self.assertTrue(readable, "Proxy did not report its state")
-        return self.proxy.stdout.readline().rstrip()
+        # A recovery notification and the next ready event may arrive in one pipe read.
+        while b"\n" not in self.pending_output:
+            readable, _, _ = select.select([self.proxy.stdout], [], [], 5)
+            self.assertTrue(readable, "Proxy did not report its state")
+            data = os.read(self.proxy.stdout.fileno(), 4096)
+            self.assertTrue(data, "Proxy exited without reporting its state")
+            self.pending_output += data
+        line, self.pending_output = self.pending_output.split(b"\n", 1)
+        return line.decode()
 
     def cleanup_proxy(self):
         if self.proxy.poll() is None:
@@ -99,6 +108,20 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertIn(b"Connection: close\r\n", response)
         self.assertNotIn(b"X-Origin-Hop", response)
 
+    def test_http_10_client_receives_decoded_content_without_interim_or_chunk_framing(self):
+        client = self.client()
+        client.sendall(b"GET http://" + self.target + b"/ HTTP/1.0\r\n\r\n")
+        upstream = self.upstream()
+        receive_until(upstream, b"\r\n\r\n")
+        upstream.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n"
+                         b"Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n3\r\nabc\r\n")
+        head = receive_until(client, b"abc")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200 "), head)
+        self.assertNotIn(b"Transfer-Encoding", head)
+        self.assertNotIn(b"Trailer:", head)
+        upstream.sendall(b"2;tag=1\r\nde\r\n0\r\nX-End: done\r\n\r\n")
+        self.assertEqual(receive_all(client), b"de")
+
     def test_fixed_upload_does_not_forward_a_pipelined_request(self):
         client = self.client()
         client.sendall(b"POST http://" + self.target + b"/upload HTTP/1.1\r\n"
@@ -114,6 +137,81 @@ class ProxyIntegrationTests(unittest.TestCase):
             pass
         upstream.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
         self.assertTrue(receive_all(client).startswith(b"HTTP/1.1 201"))
+
+    def test_informational_response_does_not_replace_final_error(self):
+        for status, final in [(b"100 Continue", b""), (b"103 Early Hints", b"invalid\r\n\r\n")]:
+            with self.subTest(status=status):
+                client = self.client()
+                client.sendall(b"GET http://" + self.target + b"/ HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+                upstream = self.upstream()
+                receive_until(upstream, b"\r\n\r\n")
+                interim = b"HTTP/1.1 " + status + b"\r\n\r\n"
+                upstream.sendall(interim)
+                self.assertEqual(receive_until(client, b"\r\n\r\n"), interim)
+                upstream.sendall(final)
+                upstream.shutdown(socket.SHUT_WR)
+                self.assertEqual(receive_all(client),
+                                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    def test_continue_allows_upload_then_final_response(self):
+        client = self.client()
+        client.sendall(b"POST http://" + self.target + b"/ HTTP/1.1\r\nHost: " + self.target
+                       + b"\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+        upstream = self.upstream()
+        receive_until(upstream, b"\r\n\r\n")
+        upstream.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        self.assertEqual(receive_until(client, b"\r\n\r\n"), b"HTTP/1.1 100 Continue\r\n\r\n")
+        client.sendall(b"body")
+        self.assertEqual(receive_until(upstream, b"body"), b"body")
+        upstream.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
+        self.assertEqual(receive_all(client),
+                         b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\n"
+                         b"Content-Length: 2\r\nConnection: close\r\n\r\nok")
+
+    def test_short_upload_after_continue_returns_final_bad_request(self):
+        client = self.client()
+        client.sendall(b"POST http://" + self.target + b"/ HTTP/1.1\r\nHost: " + self.target
+                       + b"\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n")
+        upstream = self.upstream()
+        receive_until(upstream, b"\r\n\r\n")
+        upstream.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        self.assertEqual(receive_until(client, b"\r\n\r\n"), b"HTTP/1.1 100 Continue\r\n\r\n")
+        client.shutdown(socket.SHUT_WR)
+        self.assertTrue(receive_all(client).startswith(b"HTTP/1.1 400 "))
+
+    def test_early_error_drains_response_after_upload_stops(self):
+        client = self.client()
+        client.sendall(b"POST http://" + self.target + b"/ HTTP/1.1\r\nHost: " + self.target
+                       + b"\r\nContent-Length: 4096\r\n\r\n")
+        upstream = self.upstream()
+        forwarded = receive_until(upstream, b"\r\n\r\n")
+        upstream.sendall(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 5\r\n\r\nab")
+        head = receive_until(client, b"\r\n\r\nab")
+        self.assertTrue(head.startswith(b"HTTP/1.1 413 "))
+        client.sendall(b"late")
+        client.shutdown(socket.SHUT_WR)
+        if select.select([upstream], [], [], 0.15)[0]:
+            self.assertEqual(upstream.recv(64), b"")
+        upstream.sendall(b"cde")
+        self.assertEqual(receive_all(client), b"cde")
+        self.assertEqual(self.stop_proxy(), f"STOPPED {len(forwarded)} {len(head) + 3} 1 -")
+
+    def test_chunked_trailers_filter_hop_fields_in_both_directions(self):
+        client = self.client()
+        headers = (b"Transfer-Encoding: chunked\r\nConnection: X-Hop\r\n"
+                   b"Trailer: X-End, X-Hop, Keep-Alive\r\n\r\n")
+        chunks = b"2\r\nok\r\n0\r\nKeep-Alive: timeout=1\r\nX-Hop: local\r\nX-End: yes\r\n\r\n"
+        client.sendall(b"POST http://" + self.target + b"/ HTTP/1.1\r\nHost: " + self.target
+                       + b"\r\n" + headers + chunks)
+        upstream = self.upstream()
+        request = receive_until(upstream, b"X-End: yes\r\n\r\n")
+        upstream.sendall(b"HTTP/1.1 200 OK\r\n" + headers + chunks)
+        response = receive_all(client)
+        for message in [request, response]:
+            self.assertIn(b"\r\nTrailer: X-End\r\n", message)
+            self.assertNotIn(b"X-Hop", message)
+            self.assertNotIn(b"Keep-Alive", message)
+            self.assertTrue(message.endswith(b"2\r\nok\r\n0\r\nX-End: yes\r\n\r\n"))
 
     def test_fragmented_chunked_upload_and_chunked_response(self):
         client = self.client()
@@ -357,6 +455,13 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertTrue(receive_all(client).endswith(b"\r\n\r\norigin"))
 
     def test_idle_connect_tunnels_at_128_do_not_break_new_requests(self):
+        # This process owns both loopback ends in addition to the proxy's own sockets.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft < 320:
+            if hard < 320:
+                self.skipTest("128 loopback tunnels require 320 available file descriptors")
+            resource.setrlimit(resource.RLIMIT_NOFILE, (320, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
         self.origin.listen(256)
         tunnels = []
         upstreams = []
@@ -376,6 +481,30 @@ class ProxyIntegrationTests(unittest.TestCase):
         extra_upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
         self.assertTrue(receive_all(extra).endswith(b"\r\n\r\nok"))
 
+    def suspend(self):
+        self.proxy.stdin.write("suspend\n")
+        self.proxy.stdin.flush()
+        self.assertEqual(self.proxy_line(), "SUSPENDED")
+
+    def resume(self):
+        self.proxy.stdin.write("check\n")
+        self.proxy.stdin.flush()
+        self.assertEqual(self.proxy_line(), "RECOVERING")
+        self.assertEqual(self.proxy_line(), f"READY {self.port}")
+
+    def test_recovery_preserves_tunnel_with_activity_since_expiration(self):
+        client = self.client()
+        client.sendall(b"CONNECT " + self.target + b" HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
+        upstream = self.upstream()
+        receive_until(client, b"\r\n\r\n")
+        self.suspend()
+        client.sendall(b"live")
+        self.assertEqual(receive_until(upstream, b"live"), b"live")
+        self.resume()
+        upstream.sendall(b"tail")
+        self.assertEqual(receive_until(client, b"tail"), b"tail")
+        self.assertEqual(self.stop_proxy(), "STOPPED 4 4 1 -")
+
     def test_listener_recovery_after_suspension_rebinds_same_port_and_accepts_traffic(self):
         old_client = self.client()
         old_client.sendall(b"CONNECT " + self.target + b" HTTP/1.1\r\nHost: " + self.target + b"\r\n\r\n")
@@ -383,9 +512,8 @@ class ProxyIntegrationTests(unittest.TestCase):
         self.assertEqual(receive_until(old_client, b"\r\n\r\n"),
                          b"HTTP/1.1 200 Connection Established\r\n\r\n")
 
-        self.proxy.stdin.write("suspend\ncheck\n")
-        self.proxy.stdin.flush()
-        self.assertEqual(self.proxy_line(), f"READY {self.port}")
+        self.suspend()
+        self.resume()
         self.assertEqual(receive_all(old_client), b"")
         self.assertEqual(receive_all(old_upstream), b"")
 
@@ -412,6 +540,7 @@ class IPv6ProxyIntegrationTests(ProxyIntegrationTests):
         status, _, content = self.guide_request(headers=f"Host: [0:0:0:0:0:0:0:1]:{self.port}\r\n")
         self.assertEqual(status, "HTTP/1.1 200 OK")
         self.assertIn(f"[::1]:{self.port}".encode(), content)
+        self.assertIn(b'class="jp-help-host">::1</dd>', content)
         self.assertEqual(self.stop_proxy(), "STOPPED 0 0 0 -")
 
     def test_http_10_guide_without_host_uses_a_bracketed_ipv6_endpoint(self):
@@ -433,6 +562,14 @@ class IPv6ProxyIntegrationTests(ProxyIntegrationTests):
 
 class HTTPBodyTests(unittest.TestCase):
     binary = None
+
+    def test_chunk_size_rejects_padding_except_before_extensions(self):
+        output = subprocess.check_output([self.binary, "chunk-size"], text=True, timeout=5).splitlines()
+        self.assertEqual(output, ["malformed", "malformed", "malformed", "true", "true"])
+
+    def test_chunk_line_limit_is_independent_of_crlf_fragmentation(self):
+        output = subprocess.check_output([self.binary, "chunk-boundary"], text=True, timeout=5).splitlines()
+        self.assertEqual(output, ["true", "true", "true", "true", "too large", "too large"])
 
     def test_fixed_body_memory_stays_bounded_as_transfer_grows(self):
         peaks = []
@@ -480,7 +617,7 @@ class BackgroundExecutionTests(unittest.TestCase):
         self.assertEqual(self.run_scenario("unavailable"), ["1", ""])
 
     def test_immediate_expiration_does_not_leak_the_returned_task(self):
-        self.assertEqual(self.run_scenario("immediate-expiration"), ["1", "1"])
+        self.assertEqual(self.run_scenario("immediate-expiration"), ["1", "1", "1", "1"])
 
     def test_releasing_the_owner_ends_the_background_task(self):
         self.assertEqual(self.run_scenario("release"), ["1", "1"])
@@ -571,13 +708,92 @@ class ProxyReliabilityTests(unittest.TestCase):
         full_client.sendall(b"alive")
         self.assertEqual(receive_until(full_upstream, b"alive"), b"alive")
 
+    def test_capacity_preserves_pending_http_response(self):
+        origin, target, _, port = self.start_proxy("--max-peers", "1", "--evict-idle-ms", "150")
+        client = self.connect(port)
+        client.sendall(b"GET http://" + target + b"/slow HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+        upstream = self.accept(origin)
+        receive_until(upstream, b"\r\n\r\n")
+        time.sleep(0.25)
+        self.assert_at_capacity(port)
+        upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+        self.assertTrue(receive_all(client).endswith(b"\r\n\r\ndone"))
+
+    def assert_at_capacity(self, port):
+        extra = self.connect(port)
+        try:
+            extra.sendall(f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+            self.assertEqual(extra.recv(1), b"")
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+    def test_new_half_close_has_its_own_grace_at_capacity(self):
+        origin, target, _, port = self.start_proxy("--max-peers", "1", "--evict-idle-ms", "400")
+        client, upstream = self.open_tunnel(origin, target, port)
+        time.sleep(0.55)
+        client.shutdown(socket.SHUT_WR)
+        self.assertEqual(receive_all(upstream), b"")
+        self.assert_at_capacity(port)
+        upstream.sendall(b"tail")
+        self.assertEqual(receive_until(client, b"tail"), b"tail")
+
+    def test_header_deadline_is_not_extended_by_partial_reads(self):
+        _, _, _, port = self.start_proxy("--pre-ready-ms", "500")
+        client = self.connect(port)
+        for fragment in [b"GET ", b"http", b"://", b"127"]:
+            client.sendall(fragment)
+            time.sleep(0.22)
+        self.assertTrue(select.select([client], [], [], 0.65)[0])
+        self.assertEqual(client.recv(1), b"")
+
+    def test_timer_gap_alone_does_not_close_a_quiet_tunnel(self):
+        origin, target, _, port = self.start_proxy("--suspension-gap-ms", "500")
+        client, upstream = self.open_tunnel(origin, target, port)
+        self.assertFalse(select.select([client], [], [], 1.3)[0])
+        upstream.sendall(b"tail")
+        self.assertEqual(receive_until(client, b"tail"), b"tail")
+
+    def test_session_recovery_preserves_totals_and_ignores_stale_events(self):
+        output = subprocess.check_output([ProxyIntegrationTests.binary, "--sessions"], text=True, timeout=5)
+        self.assertEqual(output.splitlines(), [
+            "recovery true true", "resumed 192.168.42.19:8080 true", "stopping true",
+            "failed true true", "new false true true",
+        ])
+
+    def test_snapshot_retains_latest_50_and_counts_older_active_traffic(self):
+        origin, target, proxy, port = self.start_proxy("--snapshots")
+        oldest, peer = self.open_tunnel(origin, target, port)
+        uploaded, downloaded = 0, 0
+        rows = []
+        for i in range(50):
+            method = f"M{i}"
+            with self.connect(port) as client:
+                client.sendall(method.encode() + b" http://" + target + b"/ HTTP/1.1\r\nHost: " + target + b"\r\n\r\n")
+                with self.accept(origin) as upstream:
+                    request = receive_until(upstream, b"\r\n\r\n")
+                    upstream.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    response = receive_all(client)
+                self.assertTrue(response.endswith(b"\r\n\r\nok"))
+                uploaded += len(request)
+                downloaded += len(response)
+                rows.insert(0, f"{method}:{len(request) + len(response)}")
+        oldest.sendall(b"live")
+        self.assertEqual(receive_until(peer, b"live"), b"live")
+        expected = f"TRAFFIC {uploaded + 4} {downloaded} " + ",".join(rows)
+        for _ in range(4):
+            self.assertTrue(select.select([proxy.stdout], [], [], 3)[0])
+            snapshot = proxy.stdout.readline().rstrip()
+            if snapshot == expected:
+                break
+        self.assertEqual(snapshot, expected)
+
     def test_file_descriptor_limit_helper_preserves_and_sizes_peer_capacity(self):
         output = subprocess.check_output(
             [ProxyIntegrationTests.binary, "--fd-limit"], text=True, timeout=5
         ).splitlines()
         self.assertEqual(len(output), 2, output)
         self.assertGreaterEqual(int(output[0]), 256)
-        self.assertEqual(output[1], "64,309,512")
+        self.assertEqual(output[1], "16,32,64,309,512")
 
     def test_concurrent_large_downloads_do_not_drop_foreground_requests(self):
         origin, target, _, port = self.start_proxy()
@@ -589,10 +805,12 @@ class ProxyReliabilityTests(unittest.TestCase):
             def handle(conn):
                 try:
                     conn.settimeout(10)
-                    first = conn.recv(64)
-                    if first.startswith(b"GET "):
+                    first = conn.recv(2, socket.MSG_WAITALL)
+                    if first == b"GE":
+                        receive_until(conn, b"\r\n\r\n")
                         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     else:
+                        self.assertEqual(first, b"DL")
                         conn.sendall(payload)
                         conn.shutdown(socket.SHUT_WR)
                 finally:
@@ -684,6 +902,9 @@ class ListenerAddressTests(unittest.TestCase):
             "192.168.42.19,2001:db8:2::2", "192.168.42.19:8080",
             "2001:db8:1::2", "[2001:db8:1::2]:8080",
             "169.254.10.2", "169.254.10.2:8080",
+            "192.168.42.19", "192.168.42.19:8080",
+            "192.168.42.19", "192.168.42.19:8080",
+            "192.168.42.19", "192.168.42.19:8080",
             "fd00:1::1,2001:db8:1::2,2001:db8:2::2", "[fd00:1::1]:8080",
             "2001:db8:2::2", "[2001:db8:2::2]:8080",
             "", "-",
@@ -694,6 +915,12 @@ class ListenerAddressTests(unittest.TestCase):
             [ProxyIntegrationTests.binary, "--listener-addresses"], text=True, timeout=5
         ).splitlines()
         self.assertEqual(addresses, ["192.168.42.19", "192.0.0.1", "100.64.10.3", "-"])
+
+    def test_cellular_listener_survives_address_reordering_on_the_same_sim(self):
+        output = subprocess.check_output(
+            [ProxyIntegrationTests.binary, "--cellular-liveness"], text=True, timeout=5
+        ).splitlines()
+        self.assertEqual(output, ["active", "active", "lost", "lost", "lost"])
 
     def test_switching_data_lines_invalidates_only_the_old_cellular_selection(self):
         choices = subprocess.check_output(

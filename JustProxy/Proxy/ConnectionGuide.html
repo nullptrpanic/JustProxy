@@ -159,9 +159,7 @@ button, summary, a { cursor: pointer; }
   }
   @container jp-help (max-width: 350px) {
     #justproxy-connection-guide-responsive .jp-help-inner { padding-right: 18px; padding-left: 18px; }
-    #justproxy-connection-guide-responsive .jp-help-values { grid-template-columns: minmax(0,1fr) 57px; gap: 8px; }
     #justproxy-connection-guide-responsive .jp-help-values dd { font-size: 19px; }
-    #justproxy-connection-guide-responsive .jp-help-values > div + div { padding-left: 8px; }
     #justproxy-connection-guide-responsive .jp-help-intro h1 { font-size: 27px; letter-spacing: -.8px; }
   }
   @container jp-help (max-width: 380px) {
@@ -191,13 +189,13 @@ function justProxyLanguage(search, languages) {
   const explicit = new URLSearchParams(search).get('lang');
   if (explicit === 'en' || explicit === 'zh') return explicit;
   for (const language of languages || []) {
-    if (/^zh(?:-|$)/i.test(language)) return 'zh';
-    if (/^en(?:-|$)/i.test(language)) return 'en';
+    if (/^zh(?:[-_]|$)/i.test(language)) return 'zh';
+    if (/^en(?:[-_]|$)/i.test(language)) return 'en';
   }
   return 'en';
 }
 
-const justProxySelectedLanguage = justProxyLanguage(location.search, navigator.languages || [navigator.language]);
+const justProxySelectedLanguage = justProxyLanguage(location.search, navigator.languages?.length ? navigator.languages : [navigator.language]);
 document.documentElement.dataset.language = justProxySelectedLanguage;
 document.documentElement.lang = justProxySelectedLanguage === 'zh' ? 'zh-Hans' : 'en';
 
@@ -355,9 +353,7 @@ document.documentElement.lang = justProxySelectedLanguage === 'zh' ? 'zh-Hans' :
   "Copied": "已复制",
   "Copied proxy address ": "已复制代理地址 ",
   "Copy the selected proxy address manually.": "请手动复制已选中的代理地址。",
-  "Selected:": "已选择",
-  "Your device ·": "当前设备 ·",
-  "Copied proxy address": "已复制代理地址"
+  "Language": "语言"
 };
   const t = english => language === 'zh' ? (translations[english] ?? english) : english;
   if (language === 'zh') {

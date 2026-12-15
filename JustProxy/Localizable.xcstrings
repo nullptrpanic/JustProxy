@@ -812,6 +812,23 @@
         }
       }
     },
+    "Restoring proxy…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restoring proxy…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在恢复代理…"
+          }
+        }
+      }
+    },
     "Starting…": {
       "extractionState": "manual",
       "localizations": {

@@ -8,6 +8,7 @@
 AGENTS.md
 # Local App Store Connect API credentials
 /.apikey/
+/docs/local/
 /docs/**/plan/
 /docs/**/plans/
 

@@ -16,7 +16,7 @@ final class BackgroundExecution {
         self.onExpiration = onExpiration
     }
 
-    deinit {
+    isolated deinit {
         if let identifier { endTask(identifier) }
     }
 

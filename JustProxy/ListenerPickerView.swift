@@ -165,7 +165,7 @@ struct ListenerPickerView: View {
 }
 
 extension ListenerAddress.Kind {
-    var icon: String {
+    @MainActor var icon: String {
         switch self {
         case .hotspot: "personalhotspot"
         case .wifi: "wifi"

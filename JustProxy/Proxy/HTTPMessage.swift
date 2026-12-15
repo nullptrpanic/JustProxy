@@ -10,10 +10,14 @@ enum HTTPMessageError: Error {
 private let lineEnd = Data([13, 10])
 private let headEnd = Data([13, 10, 13, 10])
 private let optionalWhitespace = CharacterSet(charactersIn: " \t")
+private let invalidTrailerNames: Set<String> = [
+    "content-length", "transfer-encoding", "host", "connection", "trailer",
+    "proxy-authorization", "proxy-authenticate",
+]
 
 struct HTTPMessageHead {
     static let limit = 32 * 1024
-    private static let hopFields: Set<String> = [
+    private static let standardHopFields: Set<String> = [
         "connection", "keep-alive", "proxy-connection", "proxy-authorization",
         "proxy-authenticate", "te", "upgrade",
     ]
@@ -37,6 +41,17 @@ struct HTTPMessageHead {
 
     let start: String
     let fields: [Field]
+    fileprivate let hopFields: Set<String>
+
+    private init(start: String, fields: [Field]) {
+        self.start = start
+        self.fields = fields
+        var excluded = Self.standardHopFields
+        for field in fields where field.name == "connection" || field.name == "proxy-connection" {
+            excluded.formUnion(Self.list(field.value).map { $0.lowercased() })
+        }
+        hopFields = excluded
+    }
 
     static func read(from buffer: inout Data) throws -> Self? {
         guard let end = buffer.range(of: headEnd) else {
@@ -69,8 +84,7 @@ struct HTTPMessageHead {
     func framing(defaultBody: HTTPBody.Framing) throws -> HTTPBody.Framing {
         let lengths = values(for: "content-length").flatMap(Self.list)
         let encodings = values(for: "transfer-encoding").flatMap(Self.list).map { $0.lowercased() }
-        let options = connectionOptions
-        guard !options.contains("content-length"), !options.contains("transfer-encoding") else {
+        guard !hopFields.contains("content-length"), !hopFields.contains("transfer-encoding") else {
             throw HTTPMessageError.malformed
         }
         if !encodings.isEmpty {
@@ -92,20 +106,27 @@ struct HTTPMessageHead {
         close: Bool,
         maxForwards: UInt64? = nil
     ) -> Data {
-        let options = connectionOptions
         var data = Data(start.utf8)
         data.append(lineEnd)
         if let host {
             data.append(Data("Host: \(host)\r\n".utf8))
         }
-        for field in fields where !Self.hopFields.contains(field.name) && !options.contains(field.name) {
+        for field in fields where !hopFields.contains(field.name) {
             switch field.name {
             case "host" where host != nil, "content-length", "transfer-encoding":
                 continue
             case "max-forwards" where maxForwards != nil:
                 continue
-            case "trailer" where framing != .chunked:
-                continue
+            case "trailer":
+                guard framing == .chunked else { continue }
+                let names = Self.list(field.value).filter { name in
+                    let key = name.lowercased()
+                    return !key.isEmpty && key.utf8.allSatisfy(isToken)
+                        && !invalidTrailerNames.contains(key) && !hopFields.contains(key)
+                }
+                if !names.isEmpty {
+                    data.append(Data("Trailer: \(names.joined(separator: ", "))\r\n".utf8))
+                }
             default:
                 data.append(field.line)
                 data.append(lineEnd)
@@ -125,10 +146,6 @@ struct HTTPMessageHead {
         return data
     }
 
-    private var connectionOptions: Set<String> {
-        Set((values(for: "connection") + values(for: "proxy-connection")).flatMap(Self.list).map { $0.lowercased() })
-    }
-
     private static func list(_ value: String) -> [String] {
         value.components(separatedBy: ",").map { $0.trimmingCharacters(in: optionalWhitespace) }
     }
@@ -136,11 +153,12 @@ struct HTTPMessageHead {
 
 struct HTTPProxyRequest {
     let method: String
+    let isHTTP10: Bool
     let host: String
     let port: UInt16
     let path: String?
     let forwardHead: Data?
-    let framing: HTTPBody.Framing
+    let body: HTTPBody
     let maxForwards: UInt64?
 
     init(_ head: HTTPMessageHead, localEndpoint: (address: NWEndpoint.Host, port: UInt16)? = nil) throws {
@@ -149,13 +167,15 @@ struct HTTPProxyRequest {
             parts[2] == "HTTP/1.1" || parts[2] == "HTTP/1.0"
         else { throw HTTPMessageError.malformed }
         method = String(parts[0])
+        isHTTP10 = parts[2] == "HTTP/1.0"
         let target = String(parts[1])
         let hosts = head.values(for: "host")
         guard hosts.count <= 1, parts[2] != "HTTP/1.1" || hosts.first?.isEmpty == false else {
             throw HTTPMessageError.malformed
         }
 
-        framing = try head.framing(defaultBody: .none)
+        let framing = try head.framing(defaultBody: .none)
+        body = HTTPBody(framing, hopFields: head.hopFields)
         let limits = head.values(for: "max-forwards")
         if method == "OPTIONS" || method == "TRACE", !limits.isEmpty {
             guard limits.count == 1, let limit = decimal(limits[0]) else { throw HTTPMessageError.malformed }
@@ -164,14 +184,14 @@ struct HTTPProxyRequest {
             maxForwards = nil
         }
         if method == "CONNECT" {
-            guard framing == .none || framing == .fixed(0) else { throw HTTPMessageError.malformed }
+            guard body.finished else { throw HTTPMessageError.malformed }
             (host, port) = try Self.destination(target, defaultPort: nil)
             path = nil
             forwardHead = nil
             return
         }
 
-        guard head.values(for: "upgrade").isEmpty, parts[2] != "HTTP/1.0" || framing != .chunked else {
+        guard head.values(for: "upgrade").isEmpty, !isHTTP10 || framing != .chunked else {
             throw HTTPMessageError.unsupported
         }
         let authority: String
@@ -254,6 +274,8 @@ struct HTTPBody {
     }
 
     private var state: State
+    private let hopFields: Set<String>
+    private let decodeChunks: Bool
     private var pending = Data()
     private var trailerBytes = 0
 
@@ -262,7 +284,9 @@ struct HTTPBody {
         return false
     }
 
-    init(_ framing: Framing) {
+    init(_ framing: Framing, hopFields: Set<String> = [], decodeChunks: Bool = false) {
+        self.decodeChunks = decodeChunks
+        self.hopFields = framing == .chunked ? hopFields : []
         switch framing {
         case .none, .fixed(0): state = .finished
         case .fixed(let length): state = .fixed(length)
@@ -300,18 +324,21 @@ struct HTTPBody {
                 state = left == 0 ? .chunkEnd : .chunkData(left)
             case .chunkSize:
                 guard let line = try takeLine() else { break parse }
-                let size = String(decoding: line.prefix { $0 != 59 }, as: UTF8.self)
-                    .trimmingCharacters(in: optionalWhitespace)
-                guard !size.isEmpty, size.utf8.allSatisfy(isHex), let count = UInt64(size, radix: 16),
+                let digits = line.prefix(while: isHex)
+                let suffix = line.dropFirst(digits.count)
+                guard !digits.isEmpty, suffix.isEmpty || suffix.drop(while: { $0 == 32 || $0 == 9 }).first == 59,
+                    let count = UInt64(String(decoding: digits, as: UTF8.self), radix: 16),
                     line.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) })
                 else { throw HTTPMessageError.malformed }
-                output.append(line)
-                output.append(lineEnd)
+                if !decodeChunks {
+                    output.append(line)
+                    output.append(lineEnd)
+                }
                 state = count == 0 ? .trailers : .chunkData(count)
             case .chunkEnd:
                 guard pending.count >= lineEnd.count else { break parse }
                 guard pending.starts(with: lineEnd) else { throw HTTPMessageError.malformed }
-                output.append(lineEnd)
+                if !decodeChunks { output.append(lineEnd) }
                 pending.removeFirst(lineEnd.count)
                 state = .chunkSize
             case .trailers:
@@ -322,15 +349,11 @@ struct HTTPBody {
                     state = .finished
                 } else {
                     let field = try HTTPMessageHead.Field(line)
-                    guard
-                        ![
-                            "content-length", "transfer-encoding", "host", "connection",
-                            "proxy-authorization", "proxy-authenticate",
-                        ].contains(field.name)
-                    else { throw HTTPMessageError.malformed }
+                    guard !invalidTrailerNames.contains(field.name) else { throw HTTPMessageError.malformed }
+                    if decodeChunks || hopFields.contains(field.name) { continue }
                     output.append(line)
                 }
-                output.append(lineEnd)
+                if !decodeChunks { output.append(lineEnd) }
             case .fixed, .untilEOF:
                 break parse
             }
@@ -344,7 +367,8 @@ struct HTTPBody {
     private mutating func takeLine() throws -> Data? {
         let limit = 8 * 1024
         guard let range = pending.range(of: lineEnd) else {
-            if pending.count > limit { throw HTTPMessageError.headerTooLarge }
+            // A trailing CR may be the first half of the delimiter.
+            if pending.count > limit + (pending.last == 13 ? 1 : 0) { throw HTTPMessageError.headerTooLarge }
             return nil
         }
         let line = pending[..<range.lowerBound]
@@ -355,19 +379,22 @@ struct HTTPBody {
 }
 
 struct HTTPResponseStream {
-    let requestMethod: String
+    private let requestMethod: String
+    private let isHTTP10: Bool
+    private(set) var finalStatus: UInt64?
     private var pending = Data()
     private var body: HTTPBody?
 
-    init(requestMethod: String) {
-        self.requestMethod = requestMethod
+    init(request: HTTPProxyRequest) {
+        requestMethod = request.method
+        isHTTP10 = request.isHTTP10
     }
 
     var finished: Bool { body?.finished == true }
 
     mutating func consume(_ input: Data, eof: Bool) throws -> Data {
-        if body != nil {
-            return try body!.consume(input, eof: eof)
+        if let output = try body?.consume(input, eof: eof) {
+            return output
         }
         pending.append(input)
         var output = Data()
@@ -378,25 +405,31 @@ struct HTTPResponseStream {
             else { throw HTTPMessageError.malformed }
             if status == 101 { throw HTTPMessageError.unsupported }
             if status < 200 {
-                output.append(head.forwarded(start: head.start, framing: .none, close: false))
+                if !isHTTP10 {
+                    output.append(head.forwarded(start: head.start, framing: .none, close: false))
+                }
                 continue
             }
 
             let framing = try head.framing(defaultBody: .untilEOF)
             let hasBody = requestMethod != "HEAD" && status != 204 && status != 304
+            // HTTP/1.0 clients need a close-delimited body without HTTP/1.1 chunk framing.
+            let decodeChunks = isHTTP10 && framing == .chunked
             let headFraming: HTTPBody.Framing
             if hasBody {
-                headFraming = framing
+                headFraming = decodeChunks ? .untilEOF : framing
             } else if case .fixed = framing, status != 204 {
                 headFraming = framing
             } else {
                 headFraming = .none
             }
             output.append(head.forwarded(start: head.start, framing: headFraming, close: true))
-            var responseBody = HTTPBody(hasBody ? framing : .none)
+            var responseBody = HTTPBody(
+                hasBody ? framing : .none, hopFields: head.hopFields, decodeChunks: decodeChunks)
             output.append(try responseBody.consume(pending, eof: eof))
             pending.removeAll()
             body = responseBody
+            finalStatus = status
             return output
         }
         if eof { throw HTTPMessageError.malformed }

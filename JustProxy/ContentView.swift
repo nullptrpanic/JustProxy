@@ -8,12 +8,11 @@ struct ContentView: View {
     }
 
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var colorScheme
     @State private var model = ProxyModel()
     @State private var page = Page.proxy
     @State private var showingPrivacy = false
 
-    private var palette: ProxyPalette { ProxyPalette(dark: colorScheme == .dark) }
+    private let palette = ProxyPalette()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,9 +23,9 @@ struct ContentView: View {
                     ProxyHomeView(model: model, palette: palette)
                 case .traffic:
                     TrafficView(
-                        traffic: model.traffic,
-                        current: model.state.endpoint != nil,
-                        hasSession: model.hasSession,
+                        traffic: model.session.traffic,
+                        current: model.state.canStop,
+                        hasSession: model.session.hasSession,
                         palette: palette
                     )
                 }
@@ -54,8 +53,8 @@ struct ContentView: View {
                 break
             }
         }
-        .task(id: model.isListeningOnCellular) {
-            if model.isListeningOnCellular { await model.watchNetworks() }
+        .task(id: model.shouldWatchNetworks) {
+            if model.shouldWatchNetworks { await model.watchNetworks() }
         }
         .sheet(isPresented: $showingPrivacy) {
             PrivacyView(palette: palette)
@@ -144,22 +143,16 @@ struct ContentView: View {
 }
 
 struct ProxyPalette {
-    let dark: Bool
-
-    var background: Color { tone(0xF4F5F7, 0x111317) }
-    var highlight: Color { tone(0xFFFFFF, 0x20242C) }
-    var surface: Color { tone(0xFCFCFD, 0x171A20) }
-    var text: Color { tone(0x171C24, 0xEDF0F5) }
-    var secondary: Color { tone(0x586474, 0xA5AEBB) }
-    var border: Color { tone(0xDCE0E7, 0x2B303A) }
-    var accent: Color { tone(0x315CAA, 0x9CBAFF) }
-    var running: Color { tone(0x188653, 0x78DFA5) }
-    var copySurface: Color { tone(0xEEF0F4, 0x242A35) }
-    var error: Color { tone(0x9D342C, 0xF3AAA0) }
-
-    private func tone(_ light: UInt32, _ dark: UInt32) -> Color {
-        Color(rgb: self.dark ? dark : light)
-    }
+    let background = Color(rgb: 0x111317)
+    let highlight = Color(rgb: 0x20242C)
+    let surface = Color(rgb: 0x171A20)
+    let text = Color(rgb: 0xEDF0F5)
+    let secondary = Color(rgb: 0xA5AEBB)
+    let border = Color(rgb: 0x2B303A)
+    let accent = Color(rgb: 0x9CBAFF)
+    let running = Color(rgb: 0x78DFA5)
+    let copySurface = Color(rgb: 0x242A35)
+    let error = Color(rgb: 0xF3AAA0)
 }
 
 extension Color {
@@ -187,8 +180,8 @@ private struct ProxyHomeView: View {
                 powerDial
             }
             .buttonStyle(.plain)
-            .disabled(model.state.isBusy || (!running && model.selectionWarning != nil))
-            .accessibilityLabel(running ? String(localized: "Stop proxy") : String(localized: "Start proxy"))
+            .disabled(model.state.isBusy || (model.state == .off && model.selectionWarning != nil))
+            .accessibilityLabel(model.state.canStop ? String(localized: "Stop proxy") : String(localized: "Start proxy"))
             .accessibilityValue(model.state.title)
 
             HStack(spacing: 8) {
@@ -305,7 +298,7 @@ private struct ProxyHomeView: View {
             } else {
                 PowerGlyph()
                     .stroke(
-                        Color(rgb: running ? 0xA8C9FF : 0xC8D0DC),
+                        Color(rgb: model.state.canStop ? 0xA8C9FF : 0xC8D0DC),
                         style: StrokeStyle(lineWidth: 3.1, lineCap: .round)
                     )
                     .frame(width: 42, height: 46)
@@ -334,7 +327,7 @@ private struct ProxyHomeView: View {
         ]
     }
 
-    private func addressCard(_ endpoint: ProxyModel.Endpoint) -> some View {
+    private func addressCard(_ endpoint: ProxySession.Endpoint) -> some View {
         let listener = endpoint.listener
         let title = model.listenerTitle(listener)
         let kind = listener.kind

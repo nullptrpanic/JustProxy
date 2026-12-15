@@ -25,7 +25,8 @@ enum ProcessFileLimits {
 
     static func recommendedMaxPeers(fileDescriptorLimit: Int) -> Int {
         // Each peer holds up to two sockets plus headroom for listener, DNS, and system descriptors.
-        let budget = max(64, (fileDescriptorLimit - 96) / 3)
+        let reserve = min(96, fileDescriptorLimit / 4)
+        let budget = max(1, (fileDescriptorLimit - reserve) / 3)
         return min(512, budget)
     }
 }
@@ -55,6 +56,7 @@ final class ProxyServer: @unchecked Sendable {
 
     enum Event: Sendable {
         case ready(UInt16)
+        case recovering
         case traffic(ProxyTraffic)
         case stopped(ProxyTraffic, failure: String?)
     }
@@ -73,12 +75,11 @@ final class ProxyServer: @unchecked Sendable {
     private var listener: NWListener?
     private var boundPort: UInt16?
     private var timer: DispatchSourceTimer?
-    private var rebindTimer: DispatchSourceTimer?
+    private var pendingRebind: UUID?
     private var peers: [UUID: ProxyConnection] = [:]
     private var traffic = ProxyTraffic()
     private var trafficChanged = false
-    private var hasBeenReady = false
-    private var needsListenerRecovery = false
+    private var suspendedAt: ContinuousClock.Instant?
     private var rebinding = false
     private var rebindAttempts = 0
     private var lastTick = ContinuousClock.now
@@ -109,9 +110,10 @@ final class ProxyServer: @unchecked Sendable {
     }
 
     func markSuspended() {
+        let now = ContinuousClock.now
         queue.async {
             guard !self.stopped else { return }
-            self.needsListenerRecovery = true
+            self.suspendedAt = now
         }
     }
 
@@ -122,14 +124,14 @@ final class ProxyServer: @unchecked Sendable {
                 self.finish(failure: String(localized: "The current network address is no longer available."))
                 return
             }
-            if self.needsListenerRecovery {
-                self.recoverListener(closePeers: true)
+            if self.suspendedAt != nil {
+                self.recoverListener()
                 return
             }
             if self.rebinding { return }
             guard let listener = self.listener else {
-                if self.hasBeenReady {
-                    self.recoverListener(closePeers: false)
+                if self.boundPort != nil {
+                    self.recoverListener()
                 }
                 return
             }
@@ -139,8 +141,8 @@ final class ProxyServer: @unchecked Sendable {
             case .setup:
                 break
             default:
-                if self.hasBeenReady {
-                    self.recoverListener(closePeers: false)
+                if self.boundPort != nil {
+                    self.recoverListener()
                 } else {
                     self.finish(failure: String(localized: "The proxy listener has stopped. Start the proxy again."))
                 }
@@ -165,10 +167,11 @@ final class ProxyServer: @unchecked Sendable {
             let parameters = NWParameters.proxyTCP(allowLocalEndpointReuse: true)
             parameters.requiredInterface = listenAddress.interface
             parameters.requiredLocalEndpoint = .hostPort(host: listenAddress, port: port)
+            discardSuspendedPeers()
             let listener = try NWListener(using: parameters)
             self.listener = listener
-            listener.newConnectionHandler = { [weak self] client in
-                guard let self else {
+            listener.newConnectionHandler = { [weak self, weak listener] client in
+                guard let self, let listener, self.listener === listener else {
                     client.cancel()
                     return
                 }
@@ -183,14 +186,13 @@ final class ProxyServer: @unchecked Sendable {
                         return
                     }
                     self.boundPort = port.rawValue
-                    self.hasBeenReady = true
+                    self.lastTick = .now
                     self.rebinding = false
                     self.rebindAttempts = 0
-                    self.rebindTimer?.cancel()
-                    self.rebindTimer = nil
+                    self.pendingRebind = nil
                     self.startTimer()
-                    if self.needsListenerRecovery {
-                        self.recoverListener(closePeers: true)
+                    if self.suspendedAt != nil {
+                        self.recoverListener()
                         return
                     }
                     self.report(.ready(port.rawValue))
@@ -213,77 +215,71 @@ final class ProxyServer: @unchecked Sendable {
     }
 
     private func handleListenerFailure(_ message: String) {
-        if hasBeenReady, rebindAttempts < 3, addressIsAssigned {
+        if boundPort != nil, rebindAttempts < 3, addressIsAssigned {
             if let failedListener = listener {
                 failedListener.newConnectionHandler = nil
                 failedListener.stateUpdateHandler = nil
                 failedListener.cancel()
                 listener = nil
             }
-            rebinding = true
+            beginRecovery()
             rebindAttempts += 1
             let delayMs = 250 * (1 << (rebindAttempts - 1))
-            scheduleRebindTimer(milliseconds: delayMs) { [weak self] in
-                guard let self, !self.stopped else { return }
-                self.listen(targetPort: self.boundPort ?? self.port)
-            }
+            scheduleRebind(after: delayMs)
         } else {
             finish(failure: message)
         }
     }
 
-    private func recoverListener(closePeers: Bool) {
+    private func beginRecovery() {
+        guard !rebinding else { return }
+        rebinding = true
+        lastTick = .now
+        if boundPort != nil { report(.recovering) }
+    }
+
+    private func discardSuspendedPeers() {
+        guard let suspendedAt else { return }
+        self.suspendedAt = nil
+        // Background task expiration alone does not imply that every socket went stale.
+        for peer in Array(peers.values) where !peer.hasActivity(after: suspendedAt) { peer.finish() }
+    }
+
+    private func recoverListener() {
         guard !stopped else { return }
         guard addressIsAssigned else {
             finish(failure: String(localized: "The current network address is no longer available. Start the proxy again."))
             return
         }
-        if closePeers {
-            // After OS suspension, existing sockets may be defunct in the kernel.
-            for peer in Array(peers.values) { peer.finish() }
-        }
-        if rebinding { return }
-        rebinding = true
+        discardSuspendedPeers()
+        guard !rebinding else { return }
+        beginRecovery()
         rebindAttempts = 0
-        needsListenerRecovery = false
-        rebindTimer?.cancel()
-        rebindTimer = nil
-
         if let oldListener = listener {
             listener = nil
-            var resumed = false
-            let continueRebind: () -> Void = { [weak self] in
-                guard let self, !resumed, !self.stopped else { return }
-                resumed = true
-                self.rebindTimer?.cancel()
-                self.rebindTimer = nil
-                self.listen(targetPort: self.boundPort ?? self.port)
-            }
-            oldListener.newConnectionHandler = nil
-            oldListener.stateUpdateHandler = { [weak self] state in
-                guard let self, !self.stopped else { return }
-                if case .cancelled = state {
-                    continueRebind()
-                }
-            }
-            scheduleRebindTimer(milliseconds: 250, action: continueRebind)
-            oldListener.cancel()
+            scheduleRebind(after: 250, cancelling: oldListener)
         } else {
             listen(targetPort: boundPort ?? port)
         }
     }
 
-    private func scheduleRebindTimer(milliseconds: Int, action: @escaping () -> Void) {
-        rebindTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(milliseconds))
-        timer.setEventHandler { [weak self] in
-            self?.rebindTimer?.cancel()
-            self?.rebindTimer = nil
-            action()
+    private func scheduleRebind(after milliseconds: Int, cancelling oldListener: NWListener? = nil) {
+        let id = UUID()
+        pendingRebind = id
+        // Cancellation and the fallback deadline may race. Only the current attempt can win.
+        let resume: @Sendable () -> Void = { [weak self] in
+            guard let self, !self.stopped, self.pendingRebind == id else { return }
+            self.pendingRebind = nil
+            self.listen(targetPort: self.boundPort ?? self.port)
         }
-        rebindTimer = timer
-        timer.resume()
+        if let oldListener {
+            oldListener.newConnectionHandler = nil
+            oldListener.stateUpdateHandler = { state in
+                if case .cancelled = state { resume() }
+            }
+            oldListener.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + .milliseconds(milliseconds), execute: resume)
     }
 
     private func accept(_ client: NWConnection) {
@@ -318,11 +314,12 @@ final class ProxyServer: @unchecked Sendable {
         if peers.count < maxPeers { return true }
 
         let halfClosedGrace = min(configuration.evictableIdleAge, .seconds(2))
+        let idle = peers.values.filter(\.canEvictWhenIdle)
         let candidate =
-            peers.values
+            idle
             .filter { $0.isHalfClosed && $0.idleDuration(at: now) >= halfClosedGrace }
             .max { $0.idleDuration(at: now) < $1.idleDuration(at: now) }
-            ?? peers.values
+            ?? idle
             .filter { $0.idleDuration(at: now) >= configuration.evictableIdleAge }
             .max { $0.idleDuration(at: now) < $1.idleDuration(at: now) }
 
@@ -351,7 +348,6 @@ final class ProxyServer: @unchecked Sendable {
 
     private func startTimer() {
         guard timer == nil else { return }
-        lastTick = .now
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -372,16 +368,15 @@ final class ProxyServer: @unchecked Sendable {
             trafficChanged = false
             report(.traffic(traffic))
         }
-        if elapsed >= configuration.suspensionGap {
+        for peer in Array(peers.values) { peer.expireIfIdle(at: now) }
+        if !rebinding, elapsed >= configuration.suspensionGap {
             // Timer coalescing in Low Power Mode or background can delay tick() while traffic is still flowing.
             let hasRecentTraffic = peers.values.contains { $0.idleDuration(at: now) < configuration.suspensionGap }
             if !hasRecentTraffic {
-                needsListenerRecovery = true
-                recoverListener(closePeers: true)
-                return
+                // A late timer can justify rebinding, but is not evidence of a broken tunnel.
+                recoverListener()
             }
         }
-        for peer in Array(peers.values) { peer.expireIfIdle(at: now) }
     }
 
     private var addressIsAssigned: Bool {
@@ -393,8 +388,7 @@ final class ProxyServer: @unchecked Sendable {
         stopped = true
         timer?.cancel()
         timer = nil
-        rebindTimer?.cancel()
-        rebindTimer = nil
+        pendingRebind = nil
         listener?.newConnectionHandler = nil
         listener?.stateUpdateHandler = nil
         listener?.cancel()

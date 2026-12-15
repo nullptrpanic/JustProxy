@@ -16,6 +16,7 @@ struct ListenerAddress: Identifiable, Hashable {
 
 struct ListenerNetworks: Equatable {
     let addresses: [ListenerAddress]
+    private let assignedCellular: Set<LocalAddress>
     let dataServiceID: String?
     let cellularGenerations: [String: String]
 
@@ -35,6 +36,7 @@ struct ListenerNetworks: Equatable {
             }
             return true
         }
+        assignedCellular = Set(unicast.filter { $0.interface == cellularInterface })
         let ipv4Interfaces = Set(unicast.compactMap { local -> String? in
             if case .ipv4(let ip) = local.address, !ip.isLinkLocal { return local.interface }
             return nil
@@ -47,7 +49,7 @@ struct ListenerNetworks: Equatable {
         let usable = unicast.filter {
             if case .ipv6 = $0.address { return !ipv4Interfaces.contains($0.interface) }
             if case .ipv4(let ip) = $0.address, ip.isLinkLocal {
-                return ipv4Interfaces.contains($0.interface) || !ipv6Interfaces.contains($0.interface)
+                return !ipv4Interfaces.contains($0.interface) && !ipv6Interfaces.contains($0.interface)
             }
             return true
         }
@@ -73,6 +75,11 @@ struct ListenerNetworks: Equatable {
     var standbyServiceIDs: [String] {
         guard let dataServiceID else { return [] }
         return cellularGenerations.keys.filter { $0 != dataServiceID }.sorted()
+    }
+
+    // The best address for a new listener can change while a bound address is still valid.
+    func isCurrentCellularBinding(_ listener: ListenerAddress) -> Bool {
+        listener.kind == .cellular && listener.dataServiceID == dataServiceID && assignedCellular.contains(listener.local)
     }
 
     func resolve(_ selection: ListenerAddress?) -> ListenerAddress? {

@@ -30,6 +30,31 @@ struct HTTPBodyHarness {
             var usage = rusage()
             guard getrusage(RUSAGE_SELF, &usage) == 0 else { fatalError("getrusage failed") }
             print(received, body.finished, usage.ru_maxrss)
+        case "chunk-size":
+            for size in [" 1", "\t1", "1 ", "1 ;sample=yes", "1"] {
+                var body = HTTPBody(.chunked)
+                do {
+                    _ = try body.consume(Data("\(size)\r\na\r\n0\r\n\r\n".utf8), eof: true)
+                    print(body.finished)
+                } catch HTTPMessageError.malformed {
+                    print("malformed")
+                }
+            }
+        case "chunk-boundary":
+            for length in [8191, 8192, 8193] {
+                let line = "1;" + String(repeating: "a", count: length - 2)
+                let message = Data((line + "\r\nA\r\n0\r\n\r\n").utf8)
+                for split in [0, length + 1] {
+                    var body = HTTPBody(.chunked)
+                    do {
+                        var output = try body.consume(message.prefix(split), eof: false)
+                        output.append(try body.consume(message.dropFirst(split), eof: true))
+                        print(body.finished && output == message)
+                    } catch HTTPMessageError.headerTooLarge {
+                        print("too large")
+                    }
+                }
+            }
         case "fragments":
             var body = HTTPBody(.fixed(5))
             print(try body.consume(Data(), eof: false).count, body.finished)

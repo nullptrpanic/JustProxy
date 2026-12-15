@@ -7,39 +7,8 @@ import UIKit
 @MainActor
 @Observable
 final class ProxyModel {
-    struct Endpoint: Equatable {
-        let listener: ListenerAddress
-        let port: UInt16
-
-        var text: String { "\(listener.local.address.httpAuthorityHost):\(port)" }
-    }
-
-    enum State: Equatable {
-        case off
-        case starting
-        case running(Endpoint)
-        case stopping
-
-        var title: String {
-            switch self {
-            case .off: String(localized: "Proxy is off")
-            case .starting: String(localized: "Starting…")
-            case .running: String(localized: "Proxy is running")
-            case .stopping: String(localized: "Stopping…")
-            }
-        }
-
-        var endpoint: Endpoint? {
-            if case .running(let endpoint) = self { return endpoint }
-            return nil
-        }
-
-        var isBusy: Bool { self == .starting || self == .stopping }
-    }
-
-    private(set) var state: State = .off
-    private(set) var traffic = ProxyTraffic()
-    private(set) var hasSession = false
+    let session = ProxySession()
+    var state: ProxySession.State { session.state }
     private(set) var failure: String?
     private(set) var networks = ListenerNetworks()
     private(set) var selection: ListenerAddress?
@@ -49,9 +18,6 @@ final class ProxyModel {
     @ObservationIgnored private let backgroundExecution: BackgroundExecution
     @ObservationIgnored private let setIdleTimerDisabled: @MainActor (Bool) -> Void
     @ObservationIgnored private var server: ProxyServer?
-    @ObservationIgnored private var sessionID: UUID?
-    @ObservationIgnored private var sessionStarted = false
-    @ObservationIgnored private var sessionListener: ListenerAddress?
 
     init() {
         let application = UIApplication.shared
@@ -67,6 +33,12 @@ final class ProxyModel {
         backgroundExecution.onExpiration = { [weak self] in
             self?.server?.markSuspended()
         }
+        cellularMonitor.pathUpdateHandler = { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.state == .off else { return }
+                self.refreshNetworks()
+            }
+        }
         cellularMonitor.start(queue: DispatchQueue(label: "JustProxy.cellular"))
     }
 
@@ -76,19 +48,23 @@ final class ProxyModel {
 
     func didBecomeActive() {
         refreshNetworks()
-        guard state == .starting || state.endpoint != nil else { return }
+        guard state.active else { return }
         setIdleTimerDisabled(true)
         server?.validateListener()
         backgroundExecution.renew()
     }
 
     func didEnterBackground() {
-        guard state == .starting || state.endpoint != nil else { return }
+        guard state.active else { return }
         backgroundExecution.begin()
     }
 
-    var isListeningOnCellular: Bool {
-        (state == .starting || state.endpoint != nil) && sessionListener?.kind == .cellular
+    var shouldWatchNetworks: Bool {
+        isListeningOnCellular || (state == .off && selectionWarning != nil)
+    }
+
+    private var isListeningOnCellular: Bool {
+        state.active && session.listener?.kind == .cellular
     }
 
     var selectionWarning: String? {
@@ -114,10 +90,12 @@ final class ProxyModel {
             cellularGenerations: (telephony.serviceCurrentRadioAccessTechnology ?? [:]).mapValues(Self.generation)
         )
         if snapshot != networks {
+            let previousWarning = selectionWarning
             networks = snapshot
+            if let previousWarning, failure == previousWarning, selectionWarning == nil { failure = nil }
         }
-        if isListeningOnCellular, let sessionListener, snapshot.resolve(sessionListener) == nil {
-            failure = invalidatedMessage(for: sessionListener)
+        if isListeningOnCellular, let listener = session.listener, !snapshot.isCurrentCellularBinding(listener) {
+            failure = invalidatedMessage(for: listener)
             stop()
         }
     }
@@ -138,7 +116,7 @@ final class ProxyModel {
                 return
             }
             start(listener: listener)
-        case .running:
+        case .running, .recovering:
             stop()
         case .starting, .stopping:
             break
@@ -147,17 +125,13 @@ final class ProxyModel {
 
     func stop() {
         guard let server, state != .stopping else { return }
-        state = .stopping
+        session.requestStop()
         server.stop()
     }
 
     private func start(listener: ListenerAddress) {
-        let id = UUID()
-        sessionID = id
-        sessionStarted = false
-        sessionListener = listener
+        let id = session.begin(on: listener)
         failure = nil
-        state = .starting
         let server = ProxyServer(address: listener.local.address, interface: listener.local.interface, port: 8080) {
             [weak self] event in
             DispatchQueue.main.async { [weak self] in
@@ -170,30 +144,14 @@ final class ProxyModel {
         server.start()
     }
 
-    private func receive(_ event: ProxyServer.Event, session: UUID, listener: ListenerAddress) {
-        guard sessionID == session else { return }
-        switch event {
-        case .ready(let port):
-            guard state == .starting else { return }
-            traffic = ProxyTraffic()
-            sessionStarted = true
-            hasSession = true
-            state = .running(Endpoint(listener: listener, port: port))
-        case .traffic(let snapshot):
-            if sessionStarted { traffic = snapshot }
-        case .stopped(let snapshot, let failure):
-            if sessionStarted { traffic = snapshot }
-            backgroundExecution.end()
-            setIdleTimerDisabled(false)
-            server = nil
-            sessionID = nil
-            sessionStarted = false
-            sessionListener = nil
-            state = .off
-            if let failure, self.failure == nil {
-                refreshNetworks()
-                self.failure = networks.resolve(listener) == nil ? invalidatedMessage(for: listener) : failure
-            }
+    private func receive(_ event: ProxyServer.Event, session id: UUID, listener: ListenerAddress) {
+        guard session.receive(event, for: id), case .stopped(_, let failure) = event else { return }
+        backgroundExecution.end()
+        setIdleTimerDisabled(false)
+        server = nil
+        if let failure, self.failure == nil {
+            refreshNetworks()
+            self.failure = networks.resolve(listener) == nil ? invalidatedMessage(for: listener) : failure
         }
     }
 

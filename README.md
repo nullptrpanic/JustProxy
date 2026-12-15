@@ -49,7 +49,7 @@ Requirements:
 
 - macOS with a recent Xcode release that can open the project. The current development setup uses Xcode 27.2.
 - An iPhone or iPad running iOS/iPadOS 17 or later, or a compatible simulator.
-- Python 3 to run the integration harness.
+- Python 3 to run the integration harness and Node.js to check browser language selection.
 
 Open `JustProxy.xcodeproj` in Xcode, select the `JustProxy` scheme, and choose an iPhone, iPad, or simulator. Configure your signing team when building for a physical device. The app uses Apple system frameworks and has no third-party package dependencies.
 

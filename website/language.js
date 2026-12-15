@@ -2,13 +2,13 @@ function justProxyLanguage(search, languages) {
   const explicit = new URLSearchParams(search).get('lang');
   if (explicit === 'en' || explicit === 'zh') return explicit;
   for (const language of languages || []) {
-    if (/^zh(?:-|$)/i.test(language)) return 'zh';
-    if (/^en(?:-|$)/i.test(language)) return 'en';
+    if (/^zh(?:[-_]|$)/i.test(language)) return 'zh';
+    if (/^en(?:[-_]|$)/i.test(language)) return 'en';
   }
   return 'en';
 }
 
-const justProxySelectedLanguage = justProxyLanguage(location.search, navigator.languages || [navigator.language]);
+const justProxySelectedLanguage = justProxyLanguage(location.search, navigator.languages?.length ? navigator.languages : [navigator.language]);
 document.documentElement.dataset.language = justProxySelectedLanguage;
 document.documentElement.lang = justProxySelectedLanguage === 'zh' ? 'zh-Hans' : 'en';
 
